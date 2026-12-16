@@ -1,8 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/lib/auth';
+import { useDocumentTitle } from '@/lib/hooks';
+import { Button } from '@/components/ui/button';
 
 export function AuthCallbackPage() {
+  useDocumentTitle('Signing in');
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { completeCognitoCallback } = useAuth();
@@ -29,17 +32,22 @@ export function AuthCallbackPage() {
   }, [completeCognitoCallback, navigate, searchParams]);
 
   return (
-    <div className="min-h-screen bg-[#F6F8FB] flex items-center justify-center p-4">
-      <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 text-center space-y-2">
+    <main className="flex min-h-dvh items-center justify-center bg-canvas p-4">
+      <div className="w-full max-w-sm space-y-3 rounded-2xl border border-slate-200 bg-white p-6 text-center">
         {error ? (
-          <>
+          <div role="alert" className="space-y-3">
             <h1 className="text-base font-semibold text-rose-700">Sign-in failed</h1>
-            <p className="text-sm text-slate-600">{error}</p>
-          </>
+            <p className="text-sm text-slate-700">{error}</p>
+            <Button variant="outline" onClick={() => navigate('/events', { replace: true })}>
+              Back to sign in
+            </Button>
+          </div>
         ) : (
-          <p className="text-sm text-slate-600">Completing corporate Microsoft SSO sign-in...</p>
+          <p role="status" className="text-sm text-slate-700">
+            Completing corporate Microsoft SSO sign-in…
+          </p>
         )}
       </div>
-    </div>
+    </main>
   );
 }

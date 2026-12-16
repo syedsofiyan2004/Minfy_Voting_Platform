@@ -86,7 +86,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [devPersonas, setDevPersonas] = useState<DevPersonaOption[]>([]);
   const [devPersona, setDevPersona] = useState<string | null>(() => {
     if (authMode !== 'dev') return null;
-    return sessionStorage.getItem(DEV_USER_STORAGE_KEY);
+    const stored = sessionStorage.getItem(DEV_USER_STORAGE_KEY);
+    if (stored) return stored;
+    // First visit to a management route in local dev: default to handler-1 up front (same rule as
+    // hydrateSession) so the page's first API call is authenticated instead of racing the provider.
+    if (!window.location.pathname.startsWith('/vote/')) {
+      sessionStorage.setItem(DEV_USER_STORAGE_KEY, 'handler-1');
+      return 'handler-1';
+    }
+    return null;
   });
   const [cognitoToken, setCognitoToken] = useState<string | null>(() => {
     if (authMode !== 'cognito') return null;

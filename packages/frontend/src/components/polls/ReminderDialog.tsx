@@ -1,9 +1,12 @@
-import React, { useState } from 'react';
-import type { NotificationChannel } from '@eventvote/shared';
-import { Bell, CalendarClock } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import type { NotificationChannel, PollResultsReport } from '@eventvote/shared';
 import { api, ApiClientError } from '@/lib/api';
-import { fromLocalDateTimeInputValue, toLocalDateTimeInputValue } from '@/lib/utils';
+import { fromLocalDateTimeInputValue, pluralize, toLocalDateTimeInputValue } from '@/lib/utils';
+import { validateReminderSchedule } from '@/lib/validation';
+import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
+import { ChoiceGroup } from '@/components/ui/choice-group';
+import { Field } from '@/components/ui/field';
 import {
   Dialog,
   DialogContent,
@@ -12,7 +15,17 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { Input, Label } from '@/components/ui/input';
+import { Input } from '@/components/ui/input';
+
+type PendingVoter = PollResultsReport['pendingVoters'][number];
+
+/** How many pending voters each channel can actually reach (opt-in / Teams readiness). */
+export function reachableCounts(pendingVoters: PendingVoter[]): { whatsapp: number; teams: number } {
+  return {
+    whatsapp: pendingVoters.filter((v) => v.whatsappOptIn).length,
+    teams: pendingVoters.filter((v) => v.teamsAuthorized && v.hasEntraObjectId).length,
+  };
+}
 
 interface ReminderDialogProps {
   open: boolean;
@@ -22,7 +35,13 @@ interface ReminderDialogProps {
   pollTitle: string;
   pollDeadline: string;
   pendingCount: number;
+  reachable?: { whatsapp: number; teams: number };
   onDispatched: () => void;
+}
+
+function defaultScheduleValue(pollDeadline: string): string {
+  const oneHourAhead = Math.min(Date.now() + 3600_000, Date.parse(pollDeadline) - 60_000);
+  return toLocalDateTimeInputValue(new Date(Math.max(Date.now() + 60_000, oneHourAhead)).toISOString());
 }
 
 export function ReminderDialog({
@@ -33,47 +52,68 @@ export function ReminderDialog({
   pollTitle,
   pollDeadline,
   pendingCount,
+  reachable,
   onDispatched,
 }: ReminderDialogProps) {
   const [mode, setMode] = useState<'now' | 'schedule'>('now');
   const [useWhatsApp, setUseWhatsApp] = useState(true);
   const [useTeams, setUseTeams] = useState(true);
-  const [scheduledAt, setScheduledAt] = useState(() => {
-    const oneHourAhead = Math.min(Date.now() + 3600_000, Date.parse(pollDeadline) - 60_000);
-    return toLocalDateTimeInputValue(new Date(Math.max(Date.now() + 60_000, oneHourAhead)).toISOString());
-  });
+  const [scheduledAt, setScheduledAt] = useState(() => defaultScheduleValue(pollDeadline));
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Fresh state each time the dialog opens so a previous result is never shown again.
+  useEffect(() => {
+    if (!open) return;
+    setMode('now');
+    setUseWhatsApp(true);
+    setUseTeams(true);
+    setScheduledAt(defaultScheduleValue(pollDeadline));
+    setScheduleError(null);
+    setMessage(null);
+    setError(null);
+    setBusy(false);
+  }, [open, pollDeadline]);
 
   const selectedChannels: NotificationChannel[] = [
     ...(useWhatsApp ? (['whatsapp'] as const) : []),
     ...(useTeams ? (['teams'] as const) : []),
   ];
 
+  const done = message !== null;
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setError(null);
+    setScheduleError(null);
+
     if (selectedChannels.length === 0) {
       setError('Select at least one notification channel.');
       return;
     }
+    if (mode === 'schedule') {
+      const problem = validateReminderSchedule({ scheduledAt, pollDeadline });
+      if (problem) {
+        setScheduleError(problem);
+        return;
+      }
+    }
 
     setBusy(true);
-    setError(null);
-    setMessage(null);
-
     try {
       if (mode === 'now') {
         const res = await api.sendReminder(eventId, pollId, selectedChannels);
         setMessage(
-          `Reminder queued for ${res.pendingCount} pending non-voter(s) (${res.enqueued} notification jobs created).`
+          `Reminder queued for ${pluralize(res.pendingCount, 'pending voter')} (${pluralize(res.enqueued, 'notification')} created).`
         );
       } else {
         await api.scheduleReminder(eventId, pollId, {
           scheduledAt: fromLocalDateTimeInputValue(scheduledAt),
           channels: selectedChannels,
         });
-        setMessage('Scheduled reminder saved. Eligible non-voters will be re-checked at dispatch time.');
+        setMessage('Reminder scheduled. Eligible non-voters are re-checked right before it sends.');
       }
       onDispatched();
     } catch (err) {
@@ -83,111 +123,127 @@ export function ReminderDialog({
     }
   };
 
+  const channelCard = (
+    id: string,
+    label: string,
+    detail: string,
+    checked: boolean,
+    onChange: (v: boolean) => void,
+    reach?: number
+  ) => (
+    <label
+      htmlFor={id}
+      className="flex items-start gap-3 rounded-lg border border-slate-200 p-3 hover:bg-slate-50 has-[:checked]:border-brand has-[:checked]:bg-brand-soft/50 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-brand/60"
+    >
+      <input
+        id={id}
+        type="checkbox"
+        className="mt-0.5 h-4 w-4 shrink-0 accent-brand"
+        checked={checked}
+        disabled={busy || done}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center justify-between gap-2 text-sm font-medium text-slate-900">
+          {label}
+          {reach !== undefined && (
+            <span className="text-xs font-normal text-slate-600">
+              reaches {reach} of {pendingCount}
+            </span>
+          )}
+        </span>
+        <span className="block text-xs text-slate-600">{detail}</span>
+      </span>
+    </label>
+  );
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(next) => (busy ? undefined : onOpenChange(next))}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Remind pending voters</DialogTitle>
           <DialogDescription>
-            Send a reminder for <strong>{pollTitle}</strong> to the {pendingCount} eligible employee(s)
-            who have not voted yet. Employees who already voted are never reminded.
+            <strong className="font-medium text-slate-900">{pollTitle}</strong> has {pendingCount} eligible{' '}
+            {pendingCount === 1 ? 'employee' : 'employees'} who have not voted. Employees who already voted are
+            never reminded.
           </DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={handleSubmit} className="space-y-4">
-          {error && (
-            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">
-              {error}
-            </div>
-          )}
-          {message && (
-            <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
-              {message}
-            </div>
-          )}
+        <form onSubmit={handleSubmit} noValidate className="space-y-4">
+          {error && <Alert variant="error">{error}</Alert>}
+          {message && <Alert variant="success">{message}</Alert>}
 
-          {/* Mode toggle */}
-          <div className="grid grid-cols-2 rounded-lg border border-slate-200 p-1 bg-slate-50">
-            <button
-              type="button"
-              onClick={() => setMode('now')}
-              className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 text-sm font-medium transition-colors cursor-pointer ${
-                mode === 'now' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-              }`}
-            >
-              <Bell className="h-3.5 w-3.5" />
-              Send now
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode('schedule')}
-              className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 text-sm font-medium transition-colors cursor-pointer ${
-                mode === 'schedule' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-              }`}
-            >
-              <CalendarClock className="h-3.5 w-3.5" />
-              Schedule reminder
-            </button>
-          </div>
+          <ChoiceGroup
+            legend="When to send"
+            name="reminder-mode"
+            value={mode}
+            onChange={setMode}
+            disabled={busy || done}
+            options={[
+              { value: 'now', label: 'Send now' },
+              { value: 'schedule', label: 'Schedule' },
+            ]}
+          />
 
           {mode === 'schedule' && (
-            <div className="space-y-1.5">
-              <Label htmlFor="rem-time">Reminder time (must be before poll deadline)</Label>
-              <Input
-                id="rem-time"
-                type="datetime-local"
-                required
-                max={toLocalDateTimeInputValue(pollDeadline)}
-                value={scheduledAt}
-                onChange={(e) => setScheduledAt(e.target.value)}
-              />
-            </div>
+            <Field
+              label="Reminder time"
+              required
+              error={scheduleError}
+              hint="Must be in the future and before the poll deadline."
+            >
+              {(c) => (
+                <Input
+                  {...c}
+                  type="datetime-local"
+                  disabled={busy || done}
+                  max={toLocalDateTimeInputValue(pollDeadline)}
+                  value={scheduledAt}
+                  onChange={(e) => setScheduledAt(e.target.value)}
+                />
+              )}
+            </Field>
           )}
 
-          <div className="space-y-2">
-            <Label>Channels</Label>
-            <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 p-3 cursor-pointer hover:bg-slate-50">
-              <input
-                type="checkbox"
-                className="mt-0.5"
-                checked={useWhatsApp}
-                onChange={(e) => setUseWhatsApp(e.target.checked)}
-              />
-              <div>
-                <div className="text-sm font-medium text-slate-900">WhatsApp Cloud API</div>
-                <div className="text-xs text-slate-500">
-                  Sends approved template with poll link only to opted-in recipients.
-                </div>
-              </div>
-            </label>
-
-            <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 p-3 cursor-pointer hover:bg-slate-50">
-              <input
-                type="checkbox"
-                className="mt-0.5"
-                checked={useTeams}
-                onChange={(e) => setUseTeams(e.target.checked)}
-              />
-              <div>
-                <div className="text-sm font-medium text-slate-900">Microsoft Teams App</div>
-                <div className="text-xs text-slate-500">
-                  Requires tenant-installed Teams notification app and verified Entra object ID.
-                </div>
-              </div>
-            </label>
-          </div>
+          <fieldset className="space-y-2">
+            <legend className="mb-2 text-sm font-medium text-slate-700">Channels</legend>
+            {channelCard(
+              'rem-whatsapp',
+              'WhatsApp',
+              'Approved template with the poll link, only to opted-in employees.',
+              useWhatsApp,
+              setUseWhatsApp,
+              reachable?.whatsapp
+            )}
+            {channelCard(
+              'rem-teams',
+              'Microsoft Teams',
+              'Needs the Teams app installed and a verified Entra object ID.',
+              useTeams,
+              setUseTeams,
+              reachable?.teams
+            )}
+          </fieldset>
 
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
-              Close
-            </Button>
-            <Button type="submit" disabled={busy || pendingCount === 0}>
-              {busy
-                ? 'Processing...'
-                : mode === 'now'
-                  ? `Send to ${pendingCount} pending voter(s)`
-                  : 'Schedule reminder'}
-            </Button>
+            {done ? (
+              <Button type="button" onClick={() => onOpenChange(false)}>
+                Done
+              </Button>
+            ) : (
+              <>
+                <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
+                  Cancel
+                </Button>
+                <Button type="submit" loading={busy} disabled={pendingCount === 0}>
+                  {busy
+                    ? 'Processing…'
+                    : mode === 'now'
+                      ? `Send to ${pluralize(pendingCount, 'pending voter')}`
+                      : 'Schedule reminder'}
+                </Button>
+              </>
+            )}
           </DialogFooter>
         </form>
       </DialogContent>
