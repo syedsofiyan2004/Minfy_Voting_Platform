@@ -74,9 +74,11 @@ export const csvImportRequestSchema = z.object({
 export const pollOptionSchema = z.object({
   id: z.string().trim().min(1).max(64),
   label: z.string().trim().min(1, 'Option label is required').max(180),
+  description: z.string().trim().max(300).optional(),
   linkedEmployeeRecordId: z.string().trim().min(1).optional(),
   linkedEmployeeId: z.string().trim().min(1).optional(),
   linkedCorporateEmail: z.string().trim().email().optional(),
+  linkedEntraObjectId: z.string().trim().min(1).max(128).optional(),
 });
 
 export const pollQuestionSchema = z
@@ -90,6 +92,7 @@ export const pollQuestionSchema = z
     targetEmployeeRecordId: z.string().trim().min(1).optional(),
     targetEmployeeId: z.string().trim().min(1).optional(),
     targetCorporateEmail: z.string().trim().email().optional(),
+    targetEntraObjectId: z.string().trim().min(1).max(128).optional(),
   })
   .refine(
     (q) => {

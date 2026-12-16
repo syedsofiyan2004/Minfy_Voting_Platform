@@ -25,6 +25,7 @@ export async function handler(
     {
       method: event.requestContext.http.method,
       path: event.rawPath,
+      query: event.queryStringParameters ?? undefined,
       headers: event.headers ?? {},
       body,
     },

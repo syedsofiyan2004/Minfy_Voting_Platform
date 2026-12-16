@@ -56,44 +56,125 @@ export function matchEmployeeIdentity(
 }
 
 /**
- * Canonical, stable participation lock key derived from the matched employee record.
+ * All stable corporate identity keys present on an authenticated identity.
+ * Authoritative corporate identifiers ONLY (Entra OID, corporate email, employee ID).
+ */
+export function getVerifiedIdentityKeys(
+  identity: Pick<AuthIdentity, 'entraObjectId' | 'corporateEmail' | 'employeeId'>
+): string[] {
+  const keys: string[] = [];
+  const oid = identity.entraObjectId?.trim();
+  const email = normalizeEmail(identity.corporateEmail);
+  const empId = normalizeEmployeeId(identity.employeeId);
+  if (oid) keys.push(`oid:${oid}`);
+  if (email) keys.push(`email:${email}`);
+  if (empId) keys.push(`empid:${empId}`);
+  return keys;
+}
+
+/**
+ * All stable corporate identity keys present on an event roster employee record.
+ * Never returns mutable record IDs (`emp_...`) so roster replacements cannot break locks.
+ */
+export function getEmployeeIdentityKeys(
+  employee: Pick<EmployeeRecord, 'entraObjectId' | 'corporateEmail' | 'employeeId'>
+): string[] {
+  const keys: string[] = [];
+  const oid = employee.entraObjectId?.trim();
+  const email = normalizeEmail(employee.corporateEmail);
+  const empId = normalizeEmployeeId(employee.employeeId);
+  if (oid) keys.push(`oid:${oid}`);
+  if (email) keys.push(`email:${email}`);
+  if (empId) keys.push(`empid:${empId}`);
+  return keys;
+}
+
+/**
+ * Deduplicated union of all verified corporate identity keys across the SSO token
+ * and the matched roster row, ordered by stability (Entra OID -> corporate email -> employee ID).
+ */
+export function getAllParticipationLockKeys(
+  identity: Pick<AuthIdentity, 'entraObjectId' | 'corporateEmail' | 'employeeId'>,
+  employee?: Pick<EmployeeRecord, 'entraObjectId' | 'corporateEmail' | 'employeeId'>
+): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const add = (key: string) => {
+    if (!seen.has(key)) {
+      seen.add(key);
+      ordered.push(key);
+    }
+  };
+  for (const k of getVerifiedIdentityKeys(identity)) add(k);
+  if (employee) {
+    for (const k of getEmployeeIdentityKeys(employee)) add(k);
+  }
+  return ordered;
+}
+
+/**
+ * Canonical, stable participation lock key derived from the matched employee record
+ * (prefers immutable Entra OID, then corporate email, then employee ID).
  */
 export function getEmployeeIdentityKey(employee: EmployeeRecord): string {
-  if (employee.entraObjectId) return `oid:${employee.entraObjectId}`;
-  if (employee.corporateEmail) return `email:${employee.corporateEmail.toLowerCase()}`;
-  if (employee.employeeId) return `empid:${employee.employeeId.toUpperCase()}`;
+  const keys = getEmployeeIdentityKeys(employee);
+  if (keys.length > 0) return keys[0]!;
   return `rec:${employee.id}`;
 }
 
-export function isOptionLinkedToEmployee(option: PollOption, employee: EmployeeRecord): boolean {
+export function isOptionLinkedToEmployee(
+  option: PollOption,
+  employee: EmployeeRecord,
+  identity?: Pick<AuthIdentity, 'entraObjectId' | 'corporateEmail' | 'employeeId'>
+): boolean {
   if (option.linkedEmployeeRecordId && option.linkedEmployeeRecordId === employee.id) {
+    return true;
+  }
+  const optOid = option.linkedEntraObjectId?.trim();
+  const empOid = employee.entraObjectId?.trim();
+  const idOid = identity?.entraObjectId?.trim();
+  if (optOid && ((empOid && optOid === empOid) || (idOid && optOid === idOid))) {
     return true;
   }
   const optEmpId = normalizeEmployeeId(option.linkedEmployeeId);
   const empId = normalizeEmployeeId(employee.employeeId);
-  if (optEmpId && empId && optEmpId === empId) {
+  const idEmpId = normalizeEmployeeId(identity?.employeeId);
+  if (optEmpId && ((empId && optEmpId === empId) || (idEmpId && optEmpId === idEmpId))) {
     return true;
   }
   const optEmail = normalizeEmail(option.linkedCorporateEmail);
   const empEmail = normalizeEmail(employee.corporateEmail);
-  if (optEmail && empEmail && optEmail === empEmail) {
+  const idEmail = normalizeEmail(identity?.corporateEmail);
+  if (optEmail && ((empEmail && optEmail === empEmail) || (idEmail && optEmail === idEmail))) {
     return true;
   }
   return false;
 }
 
-export function isQuestionTargetingEmployee(question: PollQuestion, employee: EmployeeRecord): boolean {
+export function isQuestionTargetingEmployee(
+  question: PollQuestion,
+  employee: EmployeeRecord,
+  identity?: Pick<AuthIdentity, 'entraObjectId' | 'corporateEmail' | 'employeeId'>
+): boolean {
   if (question.targetEmployeeRecordId && question.targetEmployeeRecordId === employee.id) {
+    return true;
+  }
+  const targetOid = question.targetEntraObjectId?.trim();
+  const empOid = employee.entraObjectId?.trim();
+  const idOid = identity?.entraObjectId?.trim();
+  if (targetOid && ((empOid && targetOid === empOid) || (idOid && targetOid === idOid))) {
     return true;
   }
   const targetEmpId = normalizeEmployeeId(question.targetEmployeeId);
   const empId = normalizeEmployeeId(employee.employeeId);
-  if (targetEmpId && empId && targetEmpId === empId) {
+  const idEmpId = normalizeEmployeeId(identity?.employeeId);
+  if (targetEmpId && ((empId && targetEmpId === empId) || (idEmpId && targetEmpId === idEmpId))) {
     return true;
   }
   const targetEmail = normalizeEmail(question.targetCorporateEmail);
   const empEmail = normalizeEmail(employee.corporateEmail);
-  if (targetEmail && empEmail && targetEmail === empEmail) {
+  const idEmail = normalizeEmail(identity?.corporateEmail);
+  if (targetEmail && ((empEmail && targetEmail === empEmail) || (idEmail && targetEmail === idEmail))) {
     return true;
   }
   return false;
@@ -101,17 +182,18 @@ export function isQuestionTargetingEmployee(question: PollQuestion, employee: Em
 
 export function findSelfRestrictedItems(
   poll: PollRecord,
-  employee: EmployeeRecord
+  employee: EmployeeRecord,
+  identity?: Pick<AuthIdentity, 'entraObjectId' | 'corporateEmail' | 'employeeId'>
 ): { selfOptionIds: string[]; selfTargetQuestionIds: string[] } {
   const selfOptionIds: string[] = [];
   const selfTargetQuestionIds: string[] = [];
 
   for (const question of poll.questions) {
-    if (isQuestionTargetingEmployee(question, employee)) {
+    if (isQuestionTargetingEmployee(question, employee, identity)) {
       selfTargetQuestionIds.push(question.id);
     }
     for (const option of question.options) {
-      if (isOptionLinkedToEmployee(option, employee)) {
+      if (isOptionLinkedToEmployee(option, employee, identity)) {
         selfOptionIds.push(option.id);
       }
     }
@@ -136,10 +218,11 @@ export function validateBallotSubmission(params: {
   event: EventRecord;
   poll: PollRecord;
   employee: EmployeeRecord;
+  identity?: Pick<AuthIdentity, 'entraObjectId' | 'corporateEmail' | 'employeeId'>;
   answers: BallotAnswer[];
   now?: Date;
 }): BallotValidationResult {
-  const { event, poll, employee, answers, now = new Date() } = params;
+  const { event, poll, employee, identity, answers, now = new Date() } = params;
 
   if (event.status === 'closed' || now.getTime() > Date.parse(event.closingTime)) {
     return {
@@ -186,7 +269,7 @@ export function validateBallotSubmission(params: {
   }
 
   for (const question of poll.questions) {
-    const targetedSelf = isQuestionTargetingEmployee(question, employee);
+    const targetedSelf = isQuestionTargetingEmployee(question, employee, identity);
     const ans = answerMap.get(question.id);
 
     if (targetedSelf) {
@@ -252,7 +335,7 @@ export function validateBallotSubmission(params: {
           message: `Invalid option "${optionId}" for question "${question.prompt}".`,
         };
       }
-      if (isOptionLinkedToEmployee(option, employee)) {
+      if (isOptionLinkedToEmployee(option, employee, identity)) {
         return {
           valid: false,
           code: 'SELF_VOTE_FORBIDDEN',

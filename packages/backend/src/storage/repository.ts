@@ -12,9 +12,21 @@ export interface AtomicBallotWriteInput {
   pollId: string;
   eventId: string;
   employeeRecordId: string;
+  /** Primary canonical verified identity key (prefers Entra OID -> email -> employeeId) */
   identityKey: string;
+  /** All verified corporate identity keys to lock atomically against duplicate voting */
+  identityKeys: string[];
+  /** Canonical UTC ISO-8601 timestamp enforced against poll.deadline and event.closingTime */
+  nowIso: string;
   ballot: AnonymousBallot;
 }
+
+export interface PageResult<T> {
+  items: T[];
+  nextCursor?: string;
+}
+
+export type ClaimNotificationJobResult = 'claimed' | 'already_completed' | 'in_flight' | 'not_found';
 
 export interface Repository {
   // Events
@@ -26,6 +38,10 @@ export interface Repository {
 
   // Employees
   listEmployees(eventId: string): Promise<EmployeeRecord[]>;
+  listEmployeesPage(
+    eventId: string,
+    options?: { limit?: number; cursor?: string }
+  ): Promise<PageResult<EmployeeRecord>>;
   getEmployee(eventId: string, employeeRecordId: string): Promise<EmployeeRecord | undefined>;
   putEmployee(employee: EmployeeRecord): Promise<EmployeeRecord>;
   deleteEmployee(eventId: string, employeeRecordId: string): Promise<void>;
@@ -38,20 +54,39 @@ export interface Repository {
   updatePoll(poll: PollRecord): Promise<PollRecord>;
   deletePoll(pollId: string): Promise<void>;
 
-  // Atomic Voting (participation lock strictly separated from anonymous ballot)
+  // Atomic Voting (participation locks strictly separated from anonymous ballot)
   submitBallotAtomic(input: AtomicBallotWriteInput): Promise<VoterParticipation>;
   getVoterParticipation(pollId: string, identityKey: string): Promise<VoterParticipation | undefined>;
+  findVoterParticipationByKeys(
+    pollId: string,
+    identityKeys: string[]
+  ): Promise<VoterParticipation | undefined>;
   listVoterParticipations(pollId: string): Promise<VoterParticipation[]>;
   listAnonymousBallots(pollId: string): Promise<AnonymousBallot[]>;
 
-  // Notification delivery & deduplication
+  // Notification delivery, worker-level idempotency & provider status tracking
   createNotificationJobIdempotent(
     job: NotificationDeliveryRecord
   ): Promise<{ created: boolean; record: NotificationDeliveryRecord }>;
+  getNotificationJob(pollId: string, jobId: string): Promise<NotificationDeliveryRecord | undefined>;
+  getNotificationJobByProviderMessageId(
+    providerMessageId: string
+  ): Promise<NotificationDeliveryRecord | undefined>;
+  claimNotificationJob(
+    pollId: string,
+    jobId: string,
+    nowIso: string,
+    staleBeforeIso?: string
+  ): Promise<ClaimNotificationJobResult>;
   updateNotificationJob(
     pollId: string,
     jobId: string,
-    patch: Partial<Pick<NotificationDeliveryRecord, 'status' | 'attempts' | 'providerMessageId' | 'reason' | 'updatedAt'>>
+    patch: Partial<
+      Pick<
+        NotificationDeliveryRecord,
+        'status' | 'attempts' | 'providerMessageId' | 'reason' | 'updatedAt'
+      >
+    >
   ): Promise<void>;
   listNotificationJobs(pollId: string): Promise<NotificationDeliveryRecord[]>;
 

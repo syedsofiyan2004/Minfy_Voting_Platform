@@ -1,7 +1,7 @@
 import type { SQSBatchItemFailure, SQSBatchResponse, SQSEvent } from 'aws-lambda';
 import { loadConfig } from '../config.js';
 import { createAppContainer, type AppContainer } from '../container.js';
-import type { NotificationEnvelope } from '../notifications/types.js';
+import type { NotificationEnvelope, NotificationQueueMessage } from '../notifications/types.js';
 import { safeLog } from '../api/security.js';
 
 let cachedContainer: AppContainer | undefined;
@@ -13,26 +13,28 @@ function getContainer(): AppContainer {
   return cachedContainer;
 }
 
-/**
- * SQS consumer Lambda with partial batch failure reporting so transient provider errors
- * are retried by SQS/DLQ without re-sending already-succeeded messages in the same batch.
- */
-export async function handler(event: SQSEvent): Promise<SQSBatchResponse> {
-  const container = getContainer();
+export async function processSqsEvent(
+  event: SQSEvent,
+  container: AppContainer
+): Promise<SQSBatchResponse> {
   const batchItemFailures: SQSBatchItemFailure[] = [];
 
   for (const record of event.Records) {
     try {
-      const envelope = JSON.parse(record.body) as NotificationEnvelope;
-      const attempt = Number(record.attributes.ApproximateReceiveCount ?? '1');
-      await container.repo.updateNotificationJob(envelope.pollId, envelope.jobId, {
-        attempts: attempt,
-        updatedAt: new Date().toISOString(),
-      });
+      const parsed = JSON.parse(record.body) as NotificationQueueMessage | NotificationEnvelope;
 
-      const { retryable } = await container.notificationProcessor.processEnvelope(envelope);
-      if (retryable) {
-        batchItemFailures.push({ itemIdentifier: record.messageId });
+      if ('messageType' in parsed && parsed.messageType === 'fanout') {
+        await container.notificationProcessor.processFanout(parsed, container.queue);
+      } else {
+        const envelope =
+          'messageType' in parsed && parsed.messageType === 'delivery'
+            ? parsed.envelope
+            : (parsed as NotificationEnvelope);
+
+        const { retryable } = await container.notificationProcessor.processEnvelope(envelope);
+        if (retryable) {
+          batchItemFailures.push({ itemIdentifier: record.messageId });
+        }
       }
     } catch (err) {
       safeLog('error', 'notification_worker.record_failed', {
@@ -44,4 +46,13 @@ export async function handler(event: SQSEvent): Promise<SQSBatchResponse> {
   }
 
   return { batchItemFailures };
+}
+
+/**
+ * SQS consumer Lambda with partial batch failure reporting so transient provider errors
+ * or partial fan-out enqueue failures are retried by SQS/DLQ without re-sending
+ * already-succeeded messages in the same batch.
+ */
+export async function handler(event: SQSEvent): Promise<SQSBatchResponse> {
+  return processSqsEvent(event, getContainer());
 }

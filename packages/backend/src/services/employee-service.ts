@@ -66,19 +66,36 @@ export class EmployeeService {
     const now = new Date().toISOString();
     const newRecords: EmployeeRecord[] = preview.rows
       .filter((row) => row.status === 'valid' && row.normalized)
-      .map((row) => ({
-        id: `emp_${crypto.randomUUID().slice(0, 12)}`,
-        eventId,
-        employeeName: row.normalized!.employeeName,
-        mobileNumber: row.normalized!.mobileNumber,
-        corporateEmail: row.normalized!.corporateEmail,
-        employeeId: row.normalized!.employeeId,
-        entraObjectId: row.normalized!.entraObjectId,
-        whatsappOptIn: row.normalized!.whatsappOptIn,
-        teamsAuthorized: row.normalized!.teamsAuthorized,
-        createdAt: now,
-        updatedAt: now,
-      }));
+      .map((row) => {
+        const norm = row.normalized!;
+        // When replacing a roster, preserve existing employee record IDs for matching corporate identities
+        const existingMatch = parsed.data.replaceExisting
+          ? existingEmployees.find(
+              (e) =>
+                (norm.entraObjectId && e.entraObjectId && e.entraObjectId === norm.entraObjectId) ||
+                (norm.corporateEmail &&
+                  e.corporateEmail &&
+                  normalizeEmail(e.corporateEmail) === normalizeEmail(norm.corporateEmail)) ||
+                (norm.employeeId &&
+                  e.employeeId &&
+                  normalizeEmployeeId(e.employeeId) === normalizeEmployeeId(norm.employeeId))
+            )
+          : undefined;
+
+        return {
+          id: existingMatch?.id ?? `emp_${crypto.randomUUID().slice(0, 12)}`,
+          eventId,
+          employeeName: norm.employeeName,
+          mobileNumber: norm.mobileNumber,
+          corporateEmail: norm.corporateEmail,
+          employeeId: norm.employeeId,
+          entraObjectId: norm.entraObjectId ?? existingMatch?.entraObjectId,
+          whatsappOptIn: norm.whatsappOptIn,
+          teamsAuthorized: norm.teamsAuthorized,
+          createdAt: existingMatch?.createdAt ?? now,
+          updatedAt: now,
+        };
+      });
 
     if (parsed.data.replaceExisting) {
       const employees = await this.repo.replaceEmployees(eventId, newRecords);

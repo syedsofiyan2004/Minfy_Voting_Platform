@@ -58,7 +58,7 @@ export class PollService {
       title: parsed.data.title,
       description: parsed.data.description,
       status: 'draft',
-      deadline: parsed.data.deadline,
+      deadline: new Date(parsed.data.deadline).toISOString(),
       questions: parsed.data.questions,
       publishChannels: [],
       submissionCount: 0,
@@ -91,7 +91,9 @@ export class PollService {
       throw new ConflictError(editGuard.message!, 'PUBLISHED_POLL_IMMUTABLE');
     }
 
-    const nextDeadline = parsed.data.deadline ?? existing.deadline;
+    const nextDeadline = parsed.data.deadline
+      ? new Date(parsed.data.deadline).toISOString()
+      : existing.deadline;
     const deadlineCheck = validatePollDeadline(nextDeadline, event.closingTime);
     if (!deadlineCheck.valid) {
       throw new BadRequestError(deadlineCheck.message!, 'DEADLINE_EXCEEDS_EVENT');

@@ -123,7 +123,7 @@ export function MobileVoteCard({
                         disabled={isSelf}
                         onClick={() => toggleOption(question, option.id)}
                         className={cn(
-                          'w-full flex items-center gap-3 rounded-xl border px-3.5 py-3 text-left text-sm transition-all cursor-pointer',
+                          'w-full flex items-start gap-3 rounded-xl border px-3.5 py-3 text-left text-sm transition-all cursor-pointer',
                           isSelf
                             ? 'border-slate-200 bg-slate-50 text-slate-400 cursor-not-allowed'
                             : selected
@@ -133,7 +133,7 @@ export function MobileVoteCard({
                       >
                         <span
                           className={cn(
-                            'flex h-4 w-4 shrink-0 items-center justify-center border transition-colors',
+                            'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center border transition-colors',
                             isMultiple ? 'rounded' : 'rounded-full',
                             selected
                               ? 'border-[#1D6CF2] bg-[#1D6CF2] text-white'
@@ -142,12 +142,21 @@ export function MobileVoteCard({
                         >
                           {selected && <Check className="h-3 w-3 stroke-[3]" />}
                         </span>
-                        <span className="flex-1 truncate">{option.label || 'Untitled option'}</span>
-                        {isSelf && (
-                          <span className="text-[11px] font-normal text-slate-400">
-                            You (self-vote disabled)
+                        <span className="flex-1 min-w-0">
+                          <span className="flex items-center justify-between gap-2">
+                            <span className="truncate">{option.label || 'Untitled option'}</span>
+                            {isSelf && (
+                              <span className="shrink-0 text-[11px] font-normal text-slate-400">
+                                You (self-vote disabled)
+                              </span>
+                            )}
                           </span>
-                        )}
+                          {option.description && (
+                            <span className="mt-0.5 block text-xs font-normal leading-snug text-slate-500">
+                              {option.description}
+                            </span>
+                          )}
+                        </span>
                       </button>
                     );
                   })}

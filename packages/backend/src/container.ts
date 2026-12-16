@@ -12,6 +12,7 @@ import {
   NotificationProcessor,
   SqsNotificationQueue,
 } from './notifications/dispatcher.js';
+import { WhatsAppWebhookSecretProvider } from './notifications/whatsapp-webhook.js';
 import type { ChannelAdapter, NotificationQueue, ReminderScheduler } from './notifications/types.js';
 import { EventService } from './services/event-service.js';
 import { EmployeeService } from './services/employee-service.js';
@@ -22,12 +23,14 @@ import { VoteService } from './services/vote-service.js';
 export interface AppContainer {
   config: BackendConfig;
   repo: Repository;
+  queue: NotificationQueue;
   eventService: EventService;
   employeeService: EmployeeService;
   pollService: PollService;
   voteService: VoteService;
   notificationService: NotificationService;
   notificationProcessor: NotificationProcessor;
+  whatsappWebhookSecrets: WhatsAppWebhookSecretProvider;
   adapters: {
     whatsapp: ChannelAdapter;
     teams: ChannelAdapter;
@@ -47,7 +50,9 @@ export function createAppContainer(
   const repo: Repository =
     overrides.repo ??
     (config.storageBackend === 'dynamodb'
-      ? new DynamoDbRepository(config.dynamoTableName, config.awsRegion)
+      ? new DynamoDbRepository(config.dynamoTableName, config.awsRegion, {
+          endpoint: config.dynamoEndpoint,
+        })
       : new MemoryRepository());
 
   const whatsappAdapter: ChannelAdapter =
@@ -59,11 +64,19 @@ export function createAppContainer(
   const teamsAdapter: ChannelAdapter =
     overrides.teamsAdapter ??
     (config.messagingMode === 'live'
-      ? new TeamsProactiveAdapter(config)
+      ? new TeamsProactiveAdapter(config, {
+          onResolvedEntraObjectId: async (employee, entraObjectId) => {
+            await repo.putEmployee({
+              ...employee,
+              entraObjectId,
+              updatedAt: new Date().toISOString(),
+            });
+          },
+        })
       : new FakeMessagingAdapter('teams', { teamsAppInstalled: true }));
 
   const adapters = { whatsapp: whatsappAdapter, teams: teamsAdapter };
-  const notificationProcessor = new NotificationProcessor(repo, adapters);
+  const notificationProcessor = new NotificationProcessor(repo, adapters, config.publicAppUrl);
 
   const queue: NotificationQueue =
     overrides.queue ??
@@ -77,6 +90,8 @@ export function createAppContainer(
       ? new EventBridgeReminderScheduler(config)
       : new LocalReminderScheduler());
 
+  const whatsappWebhookSecrets = new WhatsAppWebhookSecretProvider(config);
+
   const eventService = new EventService(repo);
   const employeeService = new EmployeeService(repo, eventService);
   const notificationService = new NotificationService(repo, eventService, queue, scheduler, config);
@@ -86,12 +101,14 @@ export function createAppContainer(
   return {
     config,
     repo,
+    queue,
     eventService,
     employeeService,
     pollService,
     voteService,
     notificationService,
     notificationProcessor,
+    whatsappWebhookSecrets,
     adapters,
   };
 }

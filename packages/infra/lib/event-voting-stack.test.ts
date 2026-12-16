@@ -4,12 +4,14 @@ import { describe, it } from 'vitest';
 import { EventVotingStack } from './event-voting-stack.js';
 
 describe('EventVotingStack CDK synthesis', () => {
-  it('synthesizes secure AWS architecture with DynamoDB PITR, S3 private origin, Cognito, SQS+DLQ, EventBridge Scheduler, and CloudWatch alarms', () => {
+  it('synthesizes secure AWS architecture with bundled Lambdas, Cognito domain + Entra OIDC, DynamoDB PITR, private S3/CloudFront + /api/* routing, WhatsApp webhook routes, SQS+DLQ, EventBridge Scheduler, and CloudWatch alarms', () => {
     const app = new cdk.App();
     const stack = new EventVotingStack(app, 'TestEventVotingStack', {
       env: { account: '123456789012', region: 'ap-south-1' },
       entraTenantId: '11111111-1111-1111-1111-111111111111',
       entraClientId: '22222222-2222-2222-2222-222222222222',
+      cognitoDomainPrefix: 'eventvote-test-auth',
+      teamsAppId: '33333333-3333-3333-3333-333333333333',
     });
 
     const template = Template.fromStack(stack);
@@ -30,12 +32,25 @@ describe('EventVotingStack CDK synthesis', () => {
       },
     });
 
-    // CloudFront with Origin Access Control & SPA fallback
+    // CloudFront with Origin Access Control, SPA fallback, and /api/* behavior
     template.resourceCountIs('AWS::CloudFront::Distribution', 1);
     template.resourceCountIs('AWS::CloudFront::OriginAccessControl', 1);
+    template.hasResourceProperties('AWS::CloudFront::Distribution', {
+      DistributionConfig: Match.objectLike({
+        CacheBehaviors: Match.arrayWith([
+          Match.objectLike({
+            PathPattern: '/api/*',
+            ViewerProtocolPolicy: 'redirect-to-https',
+          }),
+        ]),
+      }),
+    });
 
-    // Cognito + Entra OIDC provider + event-handlers group
+    // Cognito + Hosted UI Domain + Entra OIDC provider + event-handlers group
     template.resourceCountIs('AWS::Cognito::UserPool', 1);
+    template.hasResourceProperties('AWS::Cognito::UserPoolDomain', {
+      Domain: 'eventvote-test-auth',
+    });
     template.hasResourceProperties('AWS::Cognito::UserPoolIdentityProvider', {
       ProviderName: 'MicrosoftEntraID',
       ProviderType: 'OIDC',
@@ -44,9 +59,17 @@ describe('EventVotingStack CDK synthesis', () => {
       GroupName: 'event-handlers',
     });
 
-    // API Gateway HTTP API + JWT Authorizer
+    // API Gateway HTTP API + JWT Authorizer + public WhatsApp webhook routes
     template.resourceCountIs('AWS::ApiGatewayV2::Api', 1);
     template.resourceCountIs('AWS::ApiGatewayV2::Authorizer', 1);
+    template.hasResourceProperties('AWS::ApiGatewayV2::Route', {
+      RouteKey: 'POST /api/webhooks/whatsapp',
+      AuthorizationType: 'NONE',
+    });
+    template.hasResourceProperties('AWS::ApiGatewayV2::Route', {
+      RouteKey: 'GET /api/webhooks/whatsapp',
+      AuthorizationType: 'NONE',
+    });
 
     // SQS Notification Queue + DLQ
     template.resourceCountIs('AWS::SQS::Queue', 2);
@@ -60,7 +83,7 @@ describe('EventVotingStack CDK synthesis', () => {
     // CloudWatch alarms
     template.resourceCountIs('AWS::CloudWatch::Alarm', 2);
 
-    // Production Lambdas must run with APP_ENV=production and AUTH_MODE=cognito
+    // Production Lambdas must run with APP_ENV=production, AUTH_MODE=cognito, TEAMS_APP_ID
     template.hasResourceProperties('AWS::Lambda::Function', {
       Environment: {
         Variables: Match.objectLike({
@@ -68,8 +91,14 @@ describe('EventVotingStack CDK synthesis', () => {
           AUTH_MODE: 'cognito',
           MESSAGING_MODE: 'live',
           STORAGE_BACKEND: 'dynamodb',
+          TEAMS_APP_ID: '33333333-3333-3333-3333-333333333333',
         }),
       },
     });
+
+    // Frontend runtime config & Cognito domain outputs
+    template.hasOutput('CognitoDomain', {});
+    template.hasOutput('FrontendRuntimeConfig', {});
+    template.hasOutput('WhatsAppWebhookUrl', {});
   });
 });

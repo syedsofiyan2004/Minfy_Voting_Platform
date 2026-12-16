@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as cdk from 'aws-cdk-lib';
@@ -27,19 +28,24 @@ export interface EventVotingStackProps extends cdk.StackProps {
   entraTenantId?: string;
   /** Entra App Registration Client ID (non-secret identifier) */
   entraClientId?: string;
+  /** Cognito Hosted UI domain prefix (must be globally unique per region) */
+  cognitoDomainPrefix?: string;
   /** Approved WhatsApp template name */
   whatsappTemplateName?: string;
   /** Whether the Microsoft Teams notification app is tenant-installed and authorized */
   teamsAppInstalled?: boolean;
+  /** Microsoft Teams catalog / manifest app ID (non-secret identifier) */
+  teamsAppId?: string;
   /** Custom domain URL or leave empty to default to CloudFront distribution domain */
   publicAppUrl?: string;
-  /** Optional path to compiled backend Lambda code (defaults to packages/backend/dist) */
+  /** Optional path to self-contained bundled Lambda artifact (defaults to packages/backend/dist-lambda) */
   backendDistPath?: string;
 }
 
 export class EventVotingStack extends cdk.Stack {
   readonly table: dynamodb.Table;
   readonly userPool: cognito.UserPool;
+  readonly userPoolDomain: cognito.UserPoolDomain;
   readonly userPoolClient: cognito.UserPoolClient;
   readonly httpApi: apigwv2.HttpApi;
   readonly distribution: cloudfront.Distribution;
@@ -49,8 +55,13 @@ export class EventVotingStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: EventVotingStackProps = {}) {
     super(scope, id, props);
 
-    const backendDistPath =
-      props.backendDistPath ?? path.resolve(__dirname, '../../backend/dist');
+    const defaultBundledPath = path.resolve(__dirname, '../../backend/dist-lambda');
+    const backendDistPath = props.backendDistPath ?? defaultBundledPath;
+    if (!fs.existsSync(backendDistPath)) {
+      throw new Error(
+        `Lambda deployment artifact directory not found at "${backendDistPath}". Run "npm run build -w @eventvote/backend" first so all runtime dependencies are bundled.`
+      );
+    }
 
     // 1. DynamoDB Single-Table Storage (encrypted, PITR enabled, atomic conditional writes)
     this.table = new dynamodb.Table(this, 'EventVotingTable', {
@@ -110,7 +121,7 @@ export class EventVotingStack extends cdk.Stack {
         viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
         responseHeadersPolicy: securityHeadersPolicy,
       },
-      // SPA fallback so /vote/:pollId and /events/:eventId load index.html securely
+      // SPA fallback so /vote/:pollId, /events/:eventId, and /auth/callback load index.html securely
       errorResponses: [
         {
           httpStatus: 403,
@@ -130,7 +141,7 @@ export class EventVotingStack extends cdk.Stack {
     const resolvedPublicUrl =
       props.publicAppUrl ?? `https://${this.distribution.distributionDomainName}`;
 
-    // 3. Cognito User Pool federated with Microsoft Entra ID (OIDC) + handler RBAC groups
+    // 3. Cognito User Pool + Hosted UI Domain + Microsoft Entra ID (OIDC) + handler RBAC groups
     this.userPool = new cognito.UserPool(this, 'EventVotingUserPool', {
       selfSignUpEnabled: false,
       signInAliases: { email: true },
@@ -144,6 +155,22 @@ export class EventVotingStack extends cdk.Stack {
       },
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
+
+    const sanitizedStackName = cdk.Stack.of(this)
+      .stackName.toLowerCase()
+      .replace(/[^a-z0-9-]/g, '-')
+      .slice(0, 32);
+    const domainPrefix =
+      props.cognitoDomainPrefix ??
+      `${sanitizedStackName}-${this.account.slice(-6)}`.replace(/--+/g, '-');
+
+    this.userPoolDomain = this.userPool.addDomain('CognitoDomain', {
+      cognitoDomain: {
+        domainPrefix,
+      },
+    });
+
+    const cognitoDomainHost = `${domainPrefix}.auth.${this.region}.amazoncognito.com`;
 
     new cognito.CfnUserPoolGroup(this, 'EventHandlersGroup', {
       userPoolId: this.userPool.userPoolId,
@@ -166,17 +193,20 @@ export class EventVotingStack extends cdk.Stack {
     });
 
     const whatsappSecret = new secretsmanager.Secret(this, 'WhatsAppCloudSecret', {
-      description: 'Meta WhatsApp Cloud API accessToken and phoneNumberId JSON secret',
+      description:
+        'Meta WhatsApp Cloud API JSON secret: accessToken, phoneNumberId, appSecret, webhookVerifyToken',
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
 
     const teamsSecret = new secretsmanager.Secret(this, 'TeamsProactiveSecret', {
-      description: 'Microsoft Teams proactive notification app credentials JSON secret',
+      description:
+        'Microsoft Teams proactive notification app JSON secret: clientId, clientSecret, tenantId, teamsAppId',
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
 
+    let entraProvider: cognito.UserPoolIdentityProviderOidc | undefined;
     if (props.entraTenantId && props.entraClientId) {
-      const entraProvider = new cognito.UserPoolIdentityProviderOidc(this, 'MicrosoftEntraIdp', {
+      entraProvider = new cognito.UserPoolIdentityProviderOidc(this, 'MicrosoftEntraIdp', {
         userPool: this.userPool,
         name: 'MicrosoftEntraID',
         clientId: props.entraClientId,
@@ -198,17 +228,35 @@ export class EventVotingStack extends cdk.Stack {
       supportedProviders.push(cognito.UserPoolClientIdentityProvider.COGNITO);
     }
 
+    const clientReadAttributes = new cognito.ClientAttributes()
+      .withStandardAttributes({ email: true, fullname: true })
+      .withCustomAttributes('entra_oid', 'employee_id');
+
     this.userPoolClient = this.userPool.addClient('WebAppClient', {
       generateSecret: false, // SPA Authorization Code + PKCE
       supportedIdentityProviders: supportedProviders,
+      authFlows: {
+        userSrp: false,
+        userPassword: false,
+        adminUserPassword: false,
+      },
       oAuth: {
-        flows: { authorizationCodeGrant: true },
+        flows: { authorizationCodeGrant: true, implicitCodeGrant: false },
         scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
         callbackUrls: [`${resolvedPublicUrl}/auth/callback`],
         logoutUrls: [resolvedPublicUrl],
       },
+      readAttributes: clientReadAttributes,
+      enableTokenRevocation: true,
+      accessTokenValidity: cdk.Duration.hours(1),
+      idTokenValidity: cdk.Duration.hours(1),
+      refreshTokenValidity: cdk.Duration.days(7),
       preventUserExistenceErrors: true,
     });
+
+    if (entraProvider) {
+      this.userPoolClient.node.addDependency(entraProvider);
+    }
 
     // 4. SQS Notification Queue + Dead-Letter Queue
     this.notificationDlq = new sqs.Queue(this, 'NotificationDlq', {
@@ -219,7 +267,7 @@ export class EventVotingStack extends cdk.Stack {
 
     this.notificationQueue = new sqs.Queue(this, 'NotificationQueue', {
       encryption: sqs.QueueEncryption.SQS_MANAGED,
-      visibilityTimeout: cdk.Duration.seconds(60),
+      visibilityTimeout: cdk.Duration.seconds(120),
       enforceSSL: true,
       deadLetterQueue: {
         queue: this.notificationDlq,
@@ -258,6 +306,7 @@ export class EventVotingStack extends cdk.Stack {
       TEAMS_SECRET_ARN: teamsSecret.secretArn,
       TEAMS_APP_INSTALLED: String(props.teamsAppInstalled ?? false),
       TEAMS_TENANT_ID: props.entraTenantId ?? '',
+      TEAMS_APP_ID: props.teamsAppId ?? '',
     };
 
     const codeAsset = lambda.Code.fromAsset(backendDistPath);
@@ -302,6 +351,7 @@ export class EventVotingStack extends cdk.Stack {
 
     this.table.grantReadWriteData(apiFn);
     this.notificationQueue.grantSendMessages(apiFn);
+    whatsappSecret.grantRead(apiFn); // Required for Meta webhook HMAC-SHA256 & verify token checks
     apiFn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['scheduler:CreateSchedule', 'scheduler:DeleteSchedule'],
@@ -326,13 +376,14 @@ export class EventVotingStack extends cdk.Stack {
       runtime: lambda.Runtime.NODEJS_22_X,
       handler: 'handlers/notification-worker.handler',
       code: codeAsset,
-      timeout: cdk.Duration.seconds(30),
+      timeout: cdk.Duration.seconds(60),
       memorySize: 256,
       logGroup: workerLogGroup,
       environment: commonEnv,
     });
 
     this.table.grantReadWriteData(workerFn);
+    this.notificationQueue.grantSendMessages(workerFn); // Required for async paginated fan-out batching
     whatsappSecret.grantRead(workerFn);
     teamsSecret.grantRead(workerFn);
     workerFn.addEventSource(
@@ -342,7 +393,7 @@ export class EventVotingStack extends cdk.Stack {
       })
     );
 
-    // 7. API Gateway HTTP API v2 with Cognito JWT Authorizer
+    // 7. API Gateway HTTP API v2 with Cognito JWT Authorizer + public webhook/health routes
     const jwtAuthorizer = new apigwv2Authorizers.HttpUserPoolAuthorizer(
       'CognitoAuthorizer',
       this.userPool,
@@ -352,18 +403,24 @@ export class EventVotingStack extends cdk.Stack {
     );
 
     this.httpApi = new apigwv2.HttpApi(this, 'EventVotingHttpApi', {
-      corsPreflight: {
-        allowOrigins: [resolvedPublicUrl],
-        allowMethods: [
-          apigwv2.CorsHttpMethod.GET,
-          apigwv2.CorsHttpMethod.POST,
-          apigwv2.CorsHttpMethod.PATCH,
-          apigwv2.CorsHttpMethod.PUT,
-          apigwv2.CorsHttpMethod.DELETE,
-          apigwv2.CorsHttpMethod.OPTIONS,
-        ],
-        allowHeaders: ['Authorization', 'Content-Type'],
-      },
+      // When publicAppUrl is a custom domain, configure explicit CORS preflight; otherwise
+      // CloudFront serves /api/* same-origin (avoiding any CloudFront <-> API Gateway cycle).
+      ...(props.publicAppUrl
+        ? {
+            corsPreflight: {
+              allowOrigins: [props.publicAppUrl],
+              allowMethods: [
+                apigwv2.CorsHttpMethod.GET,
+                apigwv2.CorsHttpMethod.POST,
+                apigwv2.CorsHttpMethod.PATCH,
+                apigwv2.CorsHttpMethod.PUT,
+                apigwv2.CorsHttpMethod.DELETE,
+                apigwv2.CorsHttpMethod.OPTIONS,
+              ],
+              allowHeaders: ['Authorization', 'Content-Type'],
+            },
+          }
+        : {}),
     });
 
     const apiIntegration = new apigwv2Integrations.HttpLambdaIntegration('ApiLambdaIntegration', apiFn);
@@ -371,6 +428,13 @@ export class EventVotingStack extends cdk.Stack {
     this.httpApi.addRoutes({
       path: '/api/health',
       methods: [apigwv2.HttpMethod.GET],
+      integration: apiIntegration,
+    });
+
+    // Meta WhatsApp delivery-status webhook (authenticated via verify_token / X-Hub-Signature-256)
+    this.httpApi.addRoutes({
+      path: '/api/webhooks/whatsapp',
+      methods: [apigwv2.HttpMethod.GET, apigwv2.HttpMethod.POST],
       integration: apiIntegration,
     });
 
@@ -385,6 +449,16 @@ export class EventVotingStack extends cdk.Stack {
       ],
       integration: apiIntegration,
       authorizer: jwtAuthorizer,
+    });
+
+    // Route /api/* through CloudFront to API Gateway so SPA runs same-origin in production
+    const apiDomainName = cdk.Fn.select(2, cdk.Fn.split('/', this.httpApi.apiEndpoint));
+    this.distribution.addBehavior('/api/*', new origins.HttpOrigin(apiDomainName), {
+      viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+      allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
+      cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+      originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+      responseHeadersPolicy: securityHeadersPolicy,
     });
 
     // 8. CloudWatch Alarms (API errors & Notification DLQ depth)
@@ -404,12 +478,27 @@ export class EventVotingStack extends cdk.Stack {
       alarmDescription: 'Triggers when any notification message lands in the Dead-Letter Queue.',
     });
 
-    // Stack outputs
+    // Stack outputs (including production frontend runtime config values)
     new cdk.CfnOutput(this, 'CloudFrontUrl', { value: resolvedPublicUrl });
     new cdk.CfnOutput(this, 'ApiEndpoint', { value: this.httpApi.apiEndpoint });
+    new cdk.CfnOutput(this, 'WhatsAppWebhookUrl', {
+      value: `${this.httpApi.apiEndpoint}/api/webhooks/whatsapp`,
+    });
     new cdk.CfnOutput(this, 'UserPoolId', { value: this.userPool.userPoolId });
     new cdk.CfnOutput(this, 'UserPoolClientId', { value: this.userPoolClient.userPoolClientId });
+    new cdk.CfnOutput(this, 'CognitoDomain', { value: cognitoDomainHost });
     new cdk.CfnOutput(this, 'DynamoTableName', { value: this.table.tableName });
     new cdk.CfnOutput(this, 'FrontendBucketName', { value: frontendBucket.bucketName });
+    new cdk.CfnOutput(this, 'FrontendRuntimeConfig', {
+      description: 'Upload this JSON as /config.json to the private FrontendBucket S3 origin',
+      value: cdk.Fn.sub(
+        '{"authMode":"cognito","cognitoDomain":"${CognitoDomain}","cognitoClientId":"${ClientId}","cognitoRedirectUri":"${PublicUrl}/auth/callback","apiBaseUrl":""}',
+        {
+          CognitoDomain: cognitoDomainHost,
+          ClientId: this.userPoolClient.userPoolClientId,
+          PublicUrl: resolvedPublicUrl,
+        }
+      ),
+    });
   }
 }

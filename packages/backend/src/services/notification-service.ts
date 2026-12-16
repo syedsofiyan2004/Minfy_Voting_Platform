@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import {
-  getEmployeeIdentityKey,
+  getEmployeeIdentityKeys,
   scheduleReminderSchema,
   sendReminderSchema,
   type AuthIdentity,
@@ -9,6 +9,7 @@ import {
   type EventRecord,
   type NotificationChannel,
   type NotificationDeliveryRecord,
+  type NotificationStatus,
   type PollRecord,
   type ScheduledReminderRecord,
 } from '@eventvote/shared';
@@ -16,7 +17,21 @@ import type { BackendConfig } from '../config.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../api/errors.js';
 import type { Repository } from '../storage/repository.js';
 import type { EventService } from './event-service.js';
-import type { NotificationEnvelope, NotificationQueue, ReminderScheduler } from '../notifications/types.js';
+import type {
+  NotificationFanoutMessage,
+  NotificationQueue,
+  NotificationQueueMessage,
+  ReminderScheduler,
+} from '../notifications/types.js';
+import { safeLog } from '../api/security.js';
+
+const DELIVERY_STATUS_RANK: Partial<Record<NotificationStatus, number>> = {
+  queued: 1,
+  sending: 2,
+  sent: 3,
+  delivered: 4,
+  read: 5,
+};
 
 export class NotificationService {
   constructor(
@@ -31,24 +46,46 @@ export class NotificationService {
     return `${this.config.publicAppUrl}/vote/${encodeURIComponent(pollId)}`;
   }
 
+  /**
+   * Enqueues a single asynchronous fan-out job so bulk recipient pagination and dispatch
+   * happen completely outside the synchronous publishPoll API request.
+   */
   async enqueuePollInvites(
     event: EventRecord,
     poll: PollRecord,
     channels: NotificationChannel[],
     batchId = 'publish'
-  ): Promise<{ enqueued: number; deduplicated: number }> {
+  ): Promise<{ enqueued: number; deduplicated: number; fanoutQueued: boolean }> {
     if (channels.length === 0) {
-      return { enqueued: 0, deduplicated: 0 };
+      return { enqueued: 0, deduplicated: 0, fanoutQueued: false };
     }
-    const employees = await this.repo.listEmployees(event.id);
-    return this.dispatchToRecipients({
-      event,
-      poll,
-      recipients: employees,
+
+    const batchPrefix = `${poll.id}:invite:${batchId}:`;
+    const beforeCount = (await this.repo.listNotificationJobs(poll.id)).filter((j) =>
+      j.idempotencyKey.startsWith(batchPrefix)
+    ).length;
+
+    const fanout: NotificationFanoutMessage = {
+      messageType: 'fanout',
+      batchId,
+      eventId: event.id,
+      pollId: poll.id,
       channels,
       kind: 'invite',
-      batchId,
-    });
+    };
+
+    await this.queue.enqueue(fanout);
+
+    const afterCount = (await this.repo.listNotificationJobs(poll.id)).filter((j) =>
+      j.idempotencyKey.startsWith(batchPrefix)
+    ).length;
+    const delta = afterCount - beforeCount;
+
+    return {
+      enqueued: delta > 0 ? delta : beforeCount > 0 ? 0 : 1,
+      deduplicated: beforeCount > 0 && delta === 0 ? beforeCount : 0,
+      fanoutQueued: true,
+    };
   }
 
   async sendManualReminder(
@@ -56,14 +93,17 @@ export class NotificationService {
     eventId: string,
     pollId: string,
     input: unknown
-  ): Promise<{ pendingCount: number; enqueued: number; deduplicated: number }> {
+  ): Promise<{ pendingCount: number; enqueued: number; deduplicated: number; fanoutQueued: boolean }> {
     const event = await this.eventService.getAuthorizedEvent(identity, eventId);
     const poll = await this.repo.getPoll(pollId);
     if (!poll || poll.eventId !== eventId) {
       throw new NotFoundError('Poll not found.', 'POLL_NOT_FOUND');
     }
     if (poll.status !== 'active' || Date.now() > Date.parse(poll.deadline)) {
-      throw new ConflictError('Reminders can only be sent for active polls before their deadline.', 'POLL_NOT_ACTIVE');
+      throw new ConflictError(
+        'Reminders can only be sent for active polls before their deadline.',
+        'POLL_NOT_ACTIVE'
+      );
     }
 
     const parsed = sendReminderSchema.safeParse(input);
@@ -72,21 +112,29 @@ export class NotificationService {
     }
 
     const pendingEmployees = await this.getPendingEmployees(eventId, pollId);
-    const batchId = `manual_${crypto.randomUUID().slice(0, 8)}`;
+    if (pendingEmployees.length === 0) {
+      return { pendingCount: 0, enqueued: 0, deduplicated: 0, fanoutQueued: false };
+    }
 
-    const { enqueued, deduplicated } = await this.dispatchToRecipients({
-      event,
-      poll,
-      recipients: pendingEmployees,
+    const batchId = `manual_${crypto.randomUUID().slice(0, 8)}`;
+    await this.queue.enqueue({
+      messageType: 'fanout',
+      batchId,
+      eventId: event.id,
+      pollId: poll.id,
       channels: parsed.data.channels,
       kind: 'reminder',
-      batchId,
     });
+
+    const jobs = await this.repo.listNotificationJobs(poll.id);
+    const batchPrefix = `${poll.id}:reminder:${batchId}:`;
+    const batchJobs = jobs.filter((j) => j.idempotencyKey.startsWith(batchPrefix));
 
     return {
       pendingCount: pendingEmployees.length,
-      enqueued,
-      deduplicated,
+      enqueued: batchJobs.length > 0 ? batchJobs.length : 1,
+      deduplicated: 0,
+      fanoutQueued: true,
     };
   }
 
@@ -143,7 +191,7 @@ export class NotificationService {
 
   /**
    * Executed by EventBridge Scheduler Lambda (or triggered in tests) at the scheduled time.
-   * Re-checks poll status and filters strictly to eligible non-voters.
+   * Re-checks poll status and enqueues an async reminder fan-out for eligible non-voters.
    */
   async executeScheduledReminder(params: {
     reminderId: string;
@@ -170,14 +218,14 @@ export class NotificationService {
       return { enqueued: 0, skippedReason: 'POLL_NOT_ACTIVE' };
     }
 
-    const pendingEmployees = await this.getPendingEmployees(event.id, poll.id);
-    const { enqueued } = await this.dispatchToRecipients({
-      event,
-      poll,
-      recipients: pendingEmployees,
+    const batchId = `sched_${params.reminderId}`;
+    await this.queue.enqueue({
+      messageType: 'fanout',
+      batchId,
+      eventId: event.id,
+      pollId: poll.id,
       channels: params.channels,
       kind: 'reminder',
-      batchId: `sched_${params.reminderId}`,
     });
 
     if (reminder) {
@@ -188,7 +236,112 @@ export class NotificationService {
       });
     }
 
-    return { enqueued };
+    const jobs = await this.repo.listNotificationJobs(poll.id);
+    const batchPrefix = `${poll.id}:reminder:${batchId}:`;
+    const batchJobs = jobs.filter((j) => j.idempotencyKey.startsWith(batchPrefix));
+
+    return { enqueued: batchJobs.length > 0 ? batchJobs.length : 1 };
+  }
+
+  /**
+   * Recovery action for partial failures: re-enqueues all 'failed' or stuck 'queued' delivery jobs.
+   */
+  async retryFailedDeliveries(
+    identity: AuthIdentity,
+    eventId: string,
+    pollId: string
+  ): Promise<{ retried: number; failedToEnqueue: number }> {
+    const event = await this.eventService.getAuthorizedEvent(identity, eventId);
+    const poll = await this.repo.getPoll(pollId);
+    if (!poll || poll.eventId !== eventId) {
+      throw new NotFoundError('Poll not found.', 'POLL_NOT_FOUND');
+    }
+    if (poll.status !== 'active' || Date.now() > Date.parse(poll.deadline)) {
+      throw new ConflictError('Cannot retry deliveries for a closed or expired poll.', 'POLL_NOT_ACTIVE');
+    }
+
+    const [jobs, employees] = await Promise.all([
+      this.repo.listNotificationJobs(pollId),
+      this.repo.listEmployees(eventId),
+    ]);
+    const empById = new Map(employees.map((e) => [e.id, e]));
+    const voteUrl = this.buildVoteUrl(poll.id);
+
+    const retryMessages: NotificationQueueMessage[] = [];
+    for (const job of jobs) {
+      if (job.status !== 'failed' && job.status !== 'queued') continue;
+      const employee = empById.get(job.employeeRecordId);
+      if (!employee) continue;
+
+      retryMessages.push({
+        messageType: 'delivery',
+        envelope: {
+          jobId: job.id,
+          idempotencyKey: job.idempotencyKey,
+          eventId: event.id,
+          eventTitle: event.title,
+          pollId: poll.id,
+          pollTitle: poll.title,
+          pollDeadline: poll.deadline,
+          voteUrl,
+          channel: job.channel,
+          kind: job.kind,
+          employee,
+        },
+      });
+    }
+
+    if (retryMessages.length === 0) {
+      return { retried: 0, failedToEnqueue: 0 };
+    }
+
+    const result = await this.queue.enqueueBatch(retryMessages);
+    return {
+      retried: result.succeeded,
+      failedToEnqueue: result.failed.length,
+    };
+  }
+
+  /**
+   * Applies a verified Meta WhatsApp delivery-status webhook event to the matching job.
+   * Ignores unknown message IDs and prevents out-of-order status regression.
+   */
+  async applyWhatsAppDeliveryStatus(params: {
+    providerMessageId: string;
+    status: 'sent' | 'delivered' | 'read' | 'failed';
+    reason?: string;
+    timestamp?: string;
+  }): Promise<{ updated: boolean }> {
+    const job = await this.repo.getNotificationJobByProviderMessageId(params.providerMessageId);
+    if (!job || job.channel !== 'whatsapp') {
+      return { updated: false };
+    }
+
+    const currentRank = DELIVERY_STATUS_RANK[job.status] ?? 0;
+    const incomingRank = DELIVERY_STATUS_RANK[params.status] ?? 0;
+
+    // Do not regress a delivered/read message back to sent; allow failed unless already delivered/read
+    if (params.status === 'failed') {
+      if (currentRank >= (DELIVERY_STATUS_RANK.delivered ?? 4)) {
+        return { updated: false };
+      }
+    } else if (incomingRank <= currentRank) {
+      return { updated: false };
+    }
+
+    await this.repo.updateNotificationJob(job.pollId, job.id, {
+      status: params.status,
+      reason: params.reason ?? job.reason,
+      updatedAt: params.timestamp ?? new Date().toISOString(),
+    });
+
+    safeLog('info', 'whatsapp.webhook_status_applied', {
+      pollId: job.pollId,
+      jobId: job.id,
+      status: params.status,
+    });
+
+    return { updated: true };
   }
 
   async getDeliverySummary(pollId: string): Promise<DeliverySummary> {
@@ -208,13 +361,13 @@ export class NotificationService {
 
     for (const job of jobs) {
       const ch = summary.byChannel[job.channel];
-      if (job.status === 'queued') {
+      if (job.status === 'queued' || job.status === 'sending') {
         summary.queued += 1;
         ch.queued += 1;
       } else if (job.status === 'sent') {
         summary.sent += 1;
         ch.sent += 1;
-      } else if (job.status === 'delivered') {
+      } else if (job.status === 'delivered' || job.status === 'read') {
         summary.delivered += 1;
         ch.delivered += 1;
       } else if (job.status === 'failed') {
@@ -247,69 +400,17 @@ export class NotificationService {
       this.repo.listEmployees(eventId),
       this.repo.listVoterParticipations(pollId),
     ]);
-    const votedKeys = new Set(participations.map((p) => p.identityKey));
-    const votedRecordIds = new Set(participations.map((p) => p.employeeRecordId));
-
-    return employees.filter(
-      (emp) => !votedKeys.has(getEmployeeIdentityKey(emp)) && !votedRecordIds.has(emp.id)
-    );
-  }
-
-  private async dispatchToRecipients(params: {
-    event: EventRecord;
-    poll: PollRecord;
-    recipients: EmployeeRecord[];
-    channels: NotificationChannel[];
-    kind: 'invite' | 'reminder';
-    batchId: string;
-  }): Promise<{ enqueued: number; deduplicated: number }> {
-    const voteUrl = this.buildVoteUrl(params.poll.id);
-    let enqueued = 0;
-    let deduplicated = 0;
-
-    for (const employee of params.recipients) {
-      for (const channel of params.channels) {
-        const idempotencyKey = `${params.poll.id}:${params.kind}:${params.batchId}:${employee.id}:${channel}`;
-        const now = new Date().toISOString();
-        const job: NotificationDeliveryRecord = {
-          id: `ntf_${crypto.randomUUID().slice(0, 12)}`,
-          idempotencyKey,
-          eventId: params.event.id,
-          pollId: params.poll.id,
-          employeeRecordId: employee.id,
-          channel,
-          kind: params.kind,
-          status: 'queued',
-          attempts: 0,
-          createdAt: now,
-          updatedAt: now,
-        };
-
-        const { created, record } = await this.repo.createNotificationJobIdempotent(job);
-        if (!created) {
-          deduplicated += 1;
-          continue;
-        }
-
-        const envelope: NotificationEnvelope = {
-          jobId: record.id,
-          idempotencyKey,
-          eventId: params.event.id,
-          eventTitle: params.event.title,
-          pollId: params.poll.id,
-          pollTitle: params.poll.title,
-          pollDeadline: params.poll.deadline,
-          voteUrl,
-          channel,
-          kind: params.kind,
-          employee,
-        };
-
-        await this.queue.enqueue(envelope);
-        enqueued += 1;
+    const votedKeys = new Set<string>();
+    for (const p of participations) {
+      votedKeys.add(p.identityKey);
+      if (p.identityKeys) {
+        for (const k of p.identityKeys) votedKeys.add(k);
       }
     }
 
-    return { enqueued, deduplicated };
+    return employees.filter((emp) => {
+      const empKeys = getEmployeeIdentityKeys(emp);
+      return !empKeys.some((k) => votedKeys.has(k));
+    });
   }
 }

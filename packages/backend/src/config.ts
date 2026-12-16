@@ -10,6 +10,7 @@ export interface BackendConfig {
   allowedOrigins: string[];
   storageBackend: StorageBackend;
   dynamoTableName: string;
+  dynamoEndpoint?: string;
   awsRegion: string;
   authMode: AuthMode;
   cognitoUserPoolId: string;
@@ -26,9 +27,12 @@ export interface BackendConfig {
   whatsappPhoneNumberId?: string;
   whatsappTemplateName: string;
   whatsappTemplateLanguage: string;
+  whatsappWebhookVerifyToken?: string;
+  whatsappAppSecret?: string;
   teamsSecretArn?: string;
   teamsAppInstalled: boolean;
   teamsTenantId?: string;
+  teamsAppId?: string;
 }
 
 function isPlaceholder(value: string | undefined): boolean {
@@ -64,6 +68,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
       .filter(Boolean),
     storageBackend,
     dynamoTableName: env.DYNAMODB_TABLE_NAME ?? 'event-voting-platform',
+    dynamoEndpoint: isPlaceholder(env.DYNAMODB_ENDPOINT) ? undefined : env.DYNAMODB_ENDPOINT,
     awsRegion,
     authMode,
     cognitoUserPoolId: env.COGNITO_USER_POOL_ID ?? '',
@@ -84,9 +89,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BackendConfig 
       : env.WHATSAPP_PHONE_NUMBER_ID,
     whatsappTemplateName: env.WHATSAPP_TEMPLATE_NAME ?? 'event_poll_invite',
     whatsappTemplateLanguage: env.WHATSAPP_TEMPLATE_LANGUAGE ?? 'en',
+    whatsappWebhookVerifyToken: isPlaceholder(env.WHATSAPP_WEBHOOK_VERIFY_TOKEN)
+      ? undefined
+      : env.WHATSAPP_WEBHOOK_VERIFY_TOKEN,
+    whatsappAppSecret: isPlaceholder(env.WHATSAPP_APP_SECRET) ? undefined : env.WHATSAPP_APP_SECRET,
     teamsSecretArn: isPlaceholder(env.TEAMS_SECRET_ARN) ? undefined : env.TEAMS_SECRET_ARN,
     teamsAppInstalled: env.TEAMS_APP_INSTALLED === 'true',
     teamsTenantId: isPlaceholder(env.TEAMS_TENANT_ID) ? undefined : env.TEAMS_TENANT_ID,
+    teamsAppId: isPlaceholder(env.TEAMS_APP_ID) ? undefined : env.TEAMS_APP_ID,
   };
 
   validateProductionFailClosed(config);

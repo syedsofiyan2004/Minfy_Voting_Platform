@@ -25,10 +25,16 @@ async function main() {
       headers[key] = Array.isArray(value) ? value.join(', ') : value;
     }
 
+    const query: Record<string, string | undefined> = {};
+    for (const [k, v] of url.searchParams.entries()) {
+      query[k] = v;
+    }
+
     const result = await handleApiRequest(
       {
         method: req.method ?? 'GET',
         path: url.pathname,
+        query,
         headers,
         body,
       },

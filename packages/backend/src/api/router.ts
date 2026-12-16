@@ -1,12 +1,24 @@
 import { authenticateRequest } from '../auth/authenticator.js';
 import { DEV_PERSONAS } from '../auth/dev-auth.js';
 import type { AppContainer } from '../container.js';
-import { AppError, BadRequestError, NotFoundError } from './errors.js';
+import {
+  extractWhatsAppStatusEvents,
+  verifyMetaChallengeToken,
+  verifyMetaWebhookSignature,
+} from '../notifications/whatsapp-webhook.js';
+import {
+  AppError,
+  BadRequestError,
+  ForbiddenError,
+  NotFoundError,
+  UnauthorizedError,
+} from './errors.js';
 import { buildSecurityHeaders, safeLog } from './security.js';
 
 export interface HttpRequest {
   method: string;
   path: string;
+  query?: Record<string, string | undefined>;
   headers: Record<string, string | undefined>;
   body?: string;
 }
@@ -91,6 +103,54 @@ export async function handleApiRequest(
         },
         baseHeaders
       );
+    }
+
+    // Public Meta WhatsApp Cloud API delivery-status webhook (verified via token / HMAC-SHA256)
+    if (path === '/api/webhooks/whatsapp') {
+      if (method === 'GET') {
+        const mode = req.query?.['hub.mode'];
+        const token = req.query?.['hub.verify_token'];
+        const challenge = req.query?.['hub.challenge'] ?? '';
+        const secrets = await container.whatsappWebhookSecrets.getSecrets();
+        if (mode !== 'subscribe' || !verifyMetaChallengeToken(token, secrets.webhookVerifyToken)) {
+          throw new ForbiddenError('WhatsApp webhook verification failed.', 'WEBHOOK_VERIFY_FAILED');
+        }
+        return {
+          statusCode: 200,
+          headers: {
+            ...baseHeaders,
+            'Content-Type': 'text/plain; charset=utf-8',
+          },
+          body: challenge,
+        };
+      }
+
+      if (method === 'POST') {
+        const secrets = await container.whatsappWebhookSecrets.getSecrets();
+        if (!secrets.appSecret) {
+          throw new AppError(
+            503,
+            'WEBHOOK_SECRET_NOT_CONFIGURED',
+            'WhatsApp webhook signature secret is not configured.'
+          );
+        }
+        const sigHeader = Object.entries(req.headers).find(
+          ([k]) => k.toLowerCase() === 'x-hub-signature-256'
+        )?.[1];
+        const rawBody = req.body ?? '';
+        if (!verifyMetaWebhookSignature(rawBody, sigHeader, secrets.appSecret)) {
+          throw new UnauthorizedError('Invalid WhatsApp webhook signature.', 'INVALID_WEBHOOK_SIGNATURE');
+        }
+
+        const payload = parseJsonBody(rawBody);
+        const events = extractWhatsAppStatusEvents(payload);
+        let updated = 0;
+        for (const ev of events) {
+          const res = await container.notificationService.applyWhatsAppDeliveryStatus(ev);
+          if (res.updated) updated += 1;
+        }
+        return jsonResponse(200, { received: events.length, updated }, baseHeaders);
+      }
     }
 
     // All other routes require authenticated corporate identity
@@ -315,6 +375,14 @@ export async function handleApiRequest(
       const pollId = decodeURIComponent(deliveriesMatch[2]!);
       const deliveries = await container.notificationService.listDeliveries(identity, eventId, pollId);
       return jsonResponse(200, { deliveries }, baseHeaders);
+    }
+
+    const retryDeliveriesMatch = path.match(/^\/api\/events\/([^/]+)\/polls\/([^/]+)\/deliveries\/retry$/);
+    if (retryDeliveriesMatch && method === 'POST') {
+      const eventId = decodeURIComponent(retryDeliveriesMatch[1]!);
+      const pollId = decodeURIComponent(retryDeliveriesMatch[2]!);
+      const result = await container.notificationService.retryFailedDeliveries(identity, eventId, pollId);
+      return jsonResponse(200, result, baseHeaders);
     }
 
     throw new NotFoundError(`No route matches ${method} ${path}.`);

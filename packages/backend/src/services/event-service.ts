@@ -54,8 +54,8 @@ export class EventService {
       id: `evt_${crypto.randomUUID().slice(0, 12)}`,
       title,
       description,
-      eventDate,
-      closingTime,
+      eventDate: new Date(eventDate).toISOString(),
+      closingTime: new Date(closingTime).toISOString(),
       status: 'draft',
       ownerId: identity.subject,
       ownerName: identity.displayName,
@@ -77,8 +77,10 @@ export class EventService {
     }
 
     const data = parsed.data;
-    const nextEventDate = data.eventDate ?? existing.eventDate;
-    const nextClosingTime = data.closingTime ?? existing.closingTime;
+    const nextEventDate = data.eventDate ? new Date(data.eventDate).toISOString() : existing.eventDate;
+    const nextClosingTime = data.closingTime
+      ? new Date(data.closingTime).toISOString()
+      : existing.closingTime;
 
     if (Date.parse(nextClosingTime) < Date.parse(nextEventDate)) {
       throw new BadRequestError(

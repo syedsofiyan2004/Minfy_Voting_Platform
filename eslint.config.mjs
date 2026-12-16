@@ -5,12 +5,18 @@ import reactHooks from 'eslint-plugin-react-hooks';
 
 export default tseslint.config(
   {
-    ignores: ['**/dist/**', '**/node_modules/**', '**/cdk.out/**', '**/*.d.ts'],
+    ignores: ['**/dist/**', '**/dist-lambda/**', '**/node_modules/**', '**/cdk.out/**', '**/*.d.ts'],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    files: ['packages/shared/**/*.ts', 'packages/backend/**/*.ts', 'packages/infra/**/*.ts', 'scripts/**/*.mjs'],
+    files: [
+      'packages/shared/**/*.ts',
+      'packages/backend/**/*.ts',
+      'packages/backend/scripts/**/*.mjs',
+      'packages/infra/**/*.ts',
+      'scripts/**/*.mjs',
+    ],
     languageOptions: {
       globals: globals.node,
     },

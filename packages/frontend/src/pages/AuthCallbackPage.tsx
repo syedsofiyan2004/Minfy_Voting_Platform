@@ -10,6 +10,7 @@ export function AuthCallbackPage() {
 
   useEffect(() => {
     const code = searchParams.get('code');
+    const state = searchParams.get('state');
     const authError = searchParams.get('error_description') ?? searchParams.get('error');
     if (authError) {
       setError(authError);
@@ -20,7 +21,7 @@ export function AuthCallbackPage() {
       return;
     }
 
-    completeCognitoCallback(code)
+    completeCognitoCallback(code, state)
       .then((returnTo) => navigate(returnTo, { replace: true }))
       .catch((err: unknown) => {
         setError(err instanceof Error ? err.message : 'Unable to complete sign-in.');

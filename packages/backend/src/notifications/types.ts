@@ -14,6 +14,24 @@ export interface NotificationEnvelope {
   employee: EmployeeRecord;
 }
 
+export interface NotificationFanoutMessage {
+  messageType: 'fanout';
+  batchId: string;
+  eventId: string;
+  pollId: string;
+  channels: NotificationChannel[];
+  kind: 'invite' | 'reminder';
+  cursor?: string;
+  pageSize?: number;
+}
+
+export interface NotificationDeliveryMessage {
+  messageType: 'delivery';
+  envelope: NotificationEnvelope;
+}
+
+export type NotificationQueueMessage = NotificationFanoutMessage | NotificationDeliveryMessage;
+
 export interface ProviderSendResult {
   status: NotificationStatus;
   providerMessageId?: string;
@@ -26,8 +44,14 @@ export interface ChannelAdapter {
   send(envelope: NotificationEnvelope): Promise<ProviderSendResult>;
 }
 
+export interface BatchEnqueueResult {
+  succeeded: number;
+  failed: NotificationQueueMessage[];
+}
+
 export interface NotificationQueue {
-  enqueue(envelope: NotificationEnvelope): Promise<void>;
+  enqueue(message: NotificationQueueMessage): Promise<void>;
+  enqueueBatch(messages: NotificationQueueMessage[]): Promise<BatchEnqueueResult>;
 }
 
 export interface ReminderScheduler {

@@ -48,9 +48,12 @@ export interface EmployeeRecord {
 export interface PollOption {
   id: string;
   label: string;
+  /** Optional handler-provided nominee or option description visible to voters */
+  description?: string;
   linkedEmployeeRecordId?: string;
   linkedEmployeeId?: string;
   linkedCorporateEmail?: string;
+  linkedEntraObjectId?: string;
 }
 
 export interface PollQuestion {
@@ -64,6 +67,7 @@ export interface PollQuestion {
   targetEmployeeRecordId?: string;
   targetEmployeeId?: string;
   targetCorporateEmail?: string;
+  targetEntraObjectId?: string;
 }
 
 export interface PollRecord {
@@ -109,6 +113,8 @@ export interface VoterParticipation {
   eventId: string;
   employeeRecordId: string;
   identityKey: string;
+  /** All verified corporate identity keys locked by this participation */
+  identityKeys?: string[];
   votedAt: string;
 }
 
@@ -142,8 +148,10 @@ export interface PendingVoterSummary {
 
 export type NotificationStatus =
   | 'queued'
+  | 'sending'
   | 'sent'
   | 'delivered'
+  | 'read'
   | 'failed'
   | 'skipped_opt_out'
   | 'skipped_no_teams_consent'

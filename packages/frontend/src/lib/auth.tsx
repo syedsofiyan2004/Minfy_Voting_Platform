@@ -1,17 +1,25 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { AuthIdentity } from '@eventvote/shared';
-import { api, setAuthHeaderProvider, type DevPersonaOption, type IntegrationStatus } from './api';
-
-const AUTH_MODE = (import.meta.env.VITE_AUTH_MODE ?? 'dev') as 'dev' | 'cognito';
-const COGNITO_DOMAIN = import.meta.env.VITE_COGNITO_DOMAIN ?? '';
-const COGNITO_CLIENT_ID = import.meta.env.VITE_COGNITO_CLIENT_ID ?? '';
-const COGNITO_REDIRECT_URI =
-  import.meta.env.VITE_COGNITO_REDIRECT_URI ?? `${window.location.origin}/auth/callback`;
+import {
+  api,
+  setApiBaseUrl,
+  setAuthHeaderProvider,
+  type DevPersonaOption,
+  type IntegrationStatus,
+} from './api';
+import {
+  getFrontendConfig,
+  loadFrontendRuntimeConfig,
+  validateCognitoConfig,
+  type FrontendRuntimeConfig,
+} from './config';
 
 const DEV_USER_STORAGE_KEY = 'eventvote.devPersona';
 const COGNITO_TOKEN_STORAGE_KEY = 'eventvote.idToken';
 const RETURN_TO_STORAGE_KEY = 'eventvote.returnTo';
 const PKCE_VERIFIER_STORAGE_KEY = 'eventvote.pkceVerifier';
+const OAUTH_STATE_STORAGE_KEY = 'eventvote.oauthState';
+const OAUTH_NONCE_STORAGE_KEY = 'eventvote.oauthNonce';
 
 interface AuthContextValue {
   authMode: 'dev' | 'cognito';
@@ -23,7 +31,7 @@ interface AuthContextValue {
   signInWithMicrosoft: (returnTo?: string) => Promise<void>;
   selectDevPersona: (personaKey: string) => Promise<void>;
   signOut: () => void;
-  completeCognitoCallback: (code: string) => Promise<string>;
+  completeCognitoCallback: (code: string, state: string | null) => Promise<string>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -35,13 +43,17 @@ function sanitizeReturnTo(path: string | undefined): string {
   return path;
 }
 
-async function generatePkcePair(): Promise<{ verifier: string; challenge: string }> {
-  const bytes = new Uint8Array(32);
+function randomBase64Url(byteLength = 32): string {
+  const bytes = new Uint8Array(byteLength);
   crypto.getRandomValues(bytes);
-  const verifier = btoa(String.fromCharCode(...bytes))
+  return btoa(String.fromCharCode(...bytes))
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
     .replace(/=+$/, '');
+}
+
+async function generatePkcePair(): Promise<{ verifier: string; challenge: string }> {
+  const verifier = randomBase64Url(32);
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
   const challenge = btoa(String.fromCharCode(...new Uint8Array(digest)))
     .replace(/\+/g, '-')
@@ -50,17 +62,34 @@ async function generatePkcePair(): Promise<{ verifier: string; challenge: string
   return { verifier, challenge };
 }
 
+function decodeJwtPayload(token: string): Record<string, unknown> | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const base64 = parts[1]!.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    return JSON.parse(atob(padded)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [runtimeConfig, setRuntimeConfig] = useState<FrontendRuntimeConfig>(() =>
+    getFrontendConfig()
+  );
+  const authMode = runtimeConfig.authMode;
+
   const [user, setUser] = useState<AuthIdentity | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [devPersonas, setDevPersonas] = useState<DevPersonaOption[]>([]);
   const [devPersona, setDevPersona] = useState<string | null>(() => {
-    if (AUTH_MODE !== 'dev') return null;
+    if (authMode !== 'dev') return null;
     return sessionStorage.getItem(DEV_USER_STORAGE_KEY);
   });
   const [cognitoToken, setCognitoToken] = useState<string | null>(() => {
-    if (AUTH_MODE !== 'cognito') return null;
+    if (authMode !== 'cognito') return null;
     return sessionStorage.getItem(COGNITO_TOKEN_STORAGE_KEY);
   });
 
@@ -68,7 +97,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // own effects (and fire their first API calls) before this provider's effects run, so an
   // effect-based registration left the first requests after a hard reload without credentials.
   setAuthHeaderProvider((): Record<string, string> => {
-    if (AUTH_MODE === 'cognito') {
+    if (authMode === 'cognito') {
       return cognitoToken ? { Authorization: `Bearer ${cognitoToken}` } : {};
     }
     return devPersona ? { 'X-Dev-User': devPersona } : {};
@@ -77,7 +106,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const hydrateSession = useCallback(async () => {
     setLoading(true);
     try {
-      if (AUTH_MODE === 'dev') {
+      const cfg = await loadFrontendRuntimeConfig();
+      setRuntimeConfig(cfg);
+      setApiBaseUrl(cfg.apiBaseUrl);
+
+      if (cfg.authMode === 'dev') {
         const { personas } = await api.getDevPersonas().catch(() => ({ personas: [] }));
         setDevPersonas(personas);
 
@@ -106,6 +139,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setUser(null);
           return;
         }
+        setCognitoToken(token);
         setAuthHeaderProvider(() => ({ Authorization: `Bearer ${token}` }));
         const me = await api.getMe();
         setUser(me.user);
@@ -136,82 +170,141 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const signInWithMicrosoft = useCallback(async (returnTo?: string) => {
-    const safeTarget = sanitizeReturnTo(returnTo ?? window.location.pathname + window.location.search);
-    sessionStorage.setItem(RETURN_TO_STORAGE_KEY, safeTarget);
+  const signInWithMicrosoft = useCallback(
+    async (returnTo?: string) => {
+      const cfg = await loadFrontendRuntimeConfig();
+      const safeTarget = sanitizeReturnTo(
+        returnTo ?? window.location.pathname + window.location.search
+      );
+      sessionStorage.setItem(RETURN_TO_STORAGE_KEY, safeTarget);
 
-    if (AUTH_MODE === 'dev') {
-      const defaultKey = safeTarget.startsWith('/vote/') ? 'emp-a' : 'handler-1';
-      await selectDevPersona(defaultKey);
-      return;
-    }
+      if (cfg.authMode === 'dev') {
+        const defaultKey = safeTarget.startsWith('/vote/') ? 'emp-a' : 'handler-1';
+        await selectDevPersona(defaultKey);
+        return;
+      }
 
-    const { verifier, challenge } = await generatePkcePair();
-    sessionStorage.setItem(PKCE_VERIFIER_STORAGE_KEY, verifier);
+      validateCognitoConfig(cfg);
 
-    const params = new URLSearchParams({
-      response_type: 'code',
-      client_id: COGNITO_CLIENT_ID,
-      redirect_uri: COGNITO_REDIRECT_URI,
-      scope: 'openid email profile',
-      code_challenge_method: 'S256',
-      code_challenge: challenge,
-      identity_provider: 'MicrosoftEntraID',
-    });
+      const { verifier, challenge } = await generatePkcePair();
+      const state = randomBase64Url(24);
+      const nonce = randomBase64Url(24);
+      sessionStorage.setItem(PKCE_VERIFIER_STORAGE_KEY, verifier);
+      sessionStorage.setItem(OAUTH_STATE_STORAGE_KEY, state);
+      sessionStorage.setItem(OAUTH_NONCE_STORAGE_KEY, nonce);
 
-    window.location.assign(`https://${COGNITO_DOMAIN}/oauth2/authorize?${params.toString()}`);
-  }, [selectDevPersona]);
+      const params = new URLSearchParams({
+        response_type: 'code',
+        client_id: cfg.cognitoClientId,
+        redirect_uri: cfg.cognitoRedirectUri,
+        scope: 'openid email profile',
+        code_challenge_method: 'S256',
+        code_challenge: challenge,
+        state,
+        nonce,
+        identity_provider: 'MicrosoftEntraID',
+      });
 
-  const completeCognitoCallback = useCallback(async (code: string): Promise<string> => {
-    const verifier = sessionStorage.getItem(PKCE_VERIFIER_STORAGE_KEY) ?? '';
-    const tokenRes = await fetch(`https://${COGNITO_DOMAIN}/oauth2/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'authorization_code',
-        client_id: COGNITO_CLIENT_ID,
-        code,
-        redirect_uri: COGNITO_REDIRECT_URI,
-        code_verifier: verifier,
-      }),
-    });
+      window.location.assign(
+        `https://${cfg.cognitoDomain}/oauth2/authorize?${params.toString()}`
+      );
+    },
+    [selectDevPersona]
+  );
 
-    if (!tokenRes.ok) {
-      throw new Error('Failed to complete Microsoft SSO sign-in.');
-    }
+  const completeCognitoCallback = useCallback(
+    async (code: string, returnedState: string | null): Promise<string> => {
+      const cfg = await loadFrontendRuntimeConfig();
+      validateCognitoConfig(cfg);
 
-    const tokens = (await tokenRes.json()) as { id_token?: string; access_token?: string };
-    const token = tokens.id_token ?? tokens.access_token;
-    if (!token) {
-      throw new Error('Cognito did not return a valid session token.');
-    }
+      const expectedState = sessionStorage.getItem(OAUTH_STATE_STORAGE_KEY);
+      const verifier = sessionStorage.getItem(PKCE_VERIFIER_STORAGE_KEY);
+      const expectedNonce = sessionStorage.getItem(OAUTH_NONCE_STORAGE_KEY);
 
-    sessionStorage.setItem(COGNITO_TOKEN_STORAGE_KEY, token);
-    sessionStorage.removeItem(PKCE_VERIFIER_STORAGE_KEY);
-    setCognitoToken(token);
-    setAuthHeaderProvider(() => ({ Authorization: `Bearer ${token}` }));
+      // Clear one-time OAuth artifacts immediately regardless of outcome
+      sessionStorage.removeItem(OAUTH_STATE_STORAGE_KEY);
+      sessionStorage.removeItem(PKCE_VERIFIER_STORAGE_KEY);
+      sessionStorage.removeItem(OAUTH_NONCE_STORAGE_KEY);
 
-    const me = await api.getMe();
-    setUser(me.user);
-    setIntegrations(me.integrations);
+      if (!expectedState || !returnedState || returnedState !== expectedState) {
+        throw new Error('OAuth state verification failed. Please retry Microsoft SSO sign-in.');
+      }
 
-    const returnTo = sanitizeReturnTo(sessionStorage.getItem(RETURN_TO_STORAGE_KEY) ?? '/events');
-    sessionStorage.removeItem(RETURN_TO_STORAGE_KEY);
-    return returnTo;
-  }, []);
+      if (!verifier) {
+        throw new Error('Missing PKCE session verifier. Please retry Microsoft SSO sign-in.');
+      }
+
+      const tokenRes = await fetch(`https://${cfg.cognitoDomain}/oauth2/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: cfg.cognitoClientId,
+          code,
+          redirect_uri: cfg.cognitoRedirectUri,
+          code_verifier: verifier,
+        }),
+      });
+
+      if (!tokenRes.ok) {
+        throw new Error('Failed to complete Microsoft SSO sign-in.');
+      }
+
+      const tokens = (await tokenRes.json()) as { id_token?: string; access_token?: string };
+      const idToken = tokens.id_token;
+      if (!idToken) {
+        throw new Error('Cognito did not return a valid ID token.');
+      }
+
+      if (expectedNonce) {
+        const claims = decodeJwtPayload(idToken);
+        if (!claims || claims.nonce !== expectedNonce) {
+          throw new Error('ID token nonce verification failed.');
+        }
+      }
+
+      sessionStorage.setItem(COGNITO_TOKEN_STORAGE_KEY, idToken);
+      setCognitoToken(idToken);
+      setAuthHeaderProvider(() => ({ Authorization: `Bearer ${idToken}` }));
+
+      const me = await api.getMe();
+      setUser(me.user);
+      setIntegrations(me.integrations);
+
+      const returnTo = sanitizeReturnTo(
+        sessionStorage.getItem(RETURN_TO_STORAGE_KEY) ?? '/events'
+      );
+      sessionStorage.removeItem(RETURN_TO_STORAGE_KEY);
+      return returnTo;
+    },
+    []
+  );
 
   const signOut = useCallback(() => {
     sessionStorage.removeItem(DEV_USER_STORAGE_KEY);
     sessionStorage.removeItem(COGNITO_TOKEN_STORAGE_KEY);
+    sessionStorage.removeItem(OAUTH_STATE_STORAGE_KEY);
+    sessionStorage.removeItem(OAUTH_NONCE_STORAGE_KEY);
+    sessionStorage.removeItem(PKCE_VERIFIER_STORAGE_KEY);
     setDevPersona(null);
     setCognitoToken(null);
     setUser(null);
     setAuthHeaderProvider(() => ({}));
-  }, []);
+
+    if (runtimeConfig.authMode === 'cognito' && runtimeConfig.cognitoDomain && runtimeConfig.cognitoClientId) {
+      const logoutParams = new URLSearchParams({
+        client_id: runtimeConfig.cognitoClientId,
+        logout_uri: window.location.origin,
+      });
+      window.location.assign(
+        `https://${runtimeConfig.cognitoDomain}/logout?${logoutParams.toString()}`
+      );
+    }
+  }, [runtimeConfig]);
 
   const value = useMemo<AuthContextValue>(
     () => ({
-      authMode: AUTH_MODE,
+      authMode,
       user,
       integrations,
       loading,
@@ -223,6 +316,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       completeCognitoCallback,
     }),
     [
+      authMode,
       user,
       integrations,
       loading,

@@ -46,7 +46,11 @@ export class ApiClientError extends Error {
   }
 }
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '');
+let apiBaseUrl = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '');
+
+export function setApiBaseUrl(url: string): void {
+  apiBaseUrl = url.replace(/\/+$/, '');
+}
 
 type AuthHeaderProvider = () => Record<string, string>;
 let authHeaderProvider: AuthHeaderProvider = () => ({});
@@ -62,7 +66,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     ...(init.headers as Record<string, string> | undefined),
   };
 
-  const response = await fetch(`${API_BASE}${path}`, {
+  const response = await fetch(`${apiBaseUrl}${path}`, {
     ...init,
     headers,
   });
@@ -263,6 +267,11 @@ export const api = {
   listDeliveries: (eventId: string, pollId: string) =>
     request<{ deliveries: NotificationDeliveryRecord[] }>(
       `/api/events/${encodeURIComponent(eventId)}/polls/${encodeURIComponent(pollId)}/deliveries`
+    ),
+  retryFailedDeliveries: (eventId: string, pollId: string) =>
+    request<{ retried: number; failedToEnqueue: number }>(
+      `/api/events/${encodeURIComponent(eventId)}/polls/${encodeURIComponent(pollId)}/deliveries/retry`,
+      { method: 'POST' }
     ),
 
   // Voter endpoints

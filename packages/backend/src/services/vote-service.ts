@@ -2,12 +2,14 @@ import crypto from 'node:crypto';
 import {
   exportPollResultsCsv,
   findSelfRestrictedItems,
-  getEmployeeIdentityKey,
+  getAllParticipationLockKeys,
+  getEmployeeIdentityKeys,
   matchEmployeeIdentity,
   submitBallotSchema,
   validateBallotSubmission,
   type AnonymousBallot,
   type AuthIdentity,
+  type PollQuestion,
   type PollResultsReport,
   type QuestionResultSummary,
   type VoterPollView,
@@ -17,6 +19,21 @@ import type { Repository } from '../storage/repository.js';
 import type { EventService } from './event-service.js';
 import type { NotificationService } from './notification-service.js';
 import { safeLog } from '../api/security.js';
+
+function sanitizeQuestionsForVoter(questions: PollQuestion[]): PollQuestion[] {
+  return questions.map((q) => ({
+    id: q.id,
+    prompt: q.prompt,
+    type: q.type,
+    allowNominationNote: q.allowNominationNote,
+    maxSelections: q.maxSelections,
+    options: q.options.map((opt) => ({
+      id: opt.id,
+      label: opt.label,
+      description: opt.description,
+    })),
+  }));
+}
 
 export class VoteService {
   constructor(
@@ -45,13 +62,13 @@ export class VoteService {
     let selfTargetQuestionIds: string[] = [];
 
     if (matchedEmployee) {
-      const identityKey = getEmployeeIdentityKey(matchedEmployee);
-      const participation = await this.repo.getVoterParticipation(poll.id, identityKey);
+      const lockKeys = getAllParticipationLockKeys(identity, matchedEmployee);
+      const participation = await this.repo.findVoterParticipationByKeys(poll.id, lockKeys);
       if (participation) {
         alreadyVoted = true;
         votedAt = participation.votedAt;
       }
-      const restricted = findSelfRestrictedItems(poll, matchedEmployee);
+      const restricted = findSelfRestrictedItems(poll, matchedEmployee, identity);
       selfOptionIds = restricted.selfOptionIds;
       selfTargetQuestionIds = restricted.selfTargetQuestionIds;
     }
@@ -76,18 +93,20 @@ export class VoteService {
       reason = 'DEADLINE_PASSED';
     }
 
+    // Only expose poll questions and nominee information to eligible employees who can still vote
+    const canViewQuestions = eligible && !alreadyVoted;
+
     return {
       poll: {
         id: poll.id,
         eventId: poll.eventId,
         eventTitle: event.title,
         eventClosingTime: event.closingTime,
-        title: poll.title,
-        description: poll.description,
+        title: matchedEmployee ? poll.title : 'Restricted Event Poll',
+        description: matchedEmployee && canViewQuestions ? poll.description : undefined,
         status: poll.status,
         deadline: poll.deadline,
-        // Never leak questions of unpublished draft polls to voters
-        questions: poll.status === 'draft' ? [] : poll.questions,
+        questions: canViewQuestions ? sanitizeQuestionsForVoter(poll.questions) : [],
       },
       eligibility: {
         eligible,
@@ -96,8 +115,8 @@ export class VoteService {
         employeeName: matchedEmployee?.employeeName,
         alreadyVoted,
         votedAt,
-        selfOptionIds,
-        selfTargetQuestionIds,
+        selfOptionIds: canViewQuestions ? selfOptionIds : [],
+        selfTargetQuestionIds: canViewQuestions ? selfTargetQuestionIds : [],
       },
     };
   }
@@ -136,6 +155,7 @@ export class VoteService {
       event,
       poll,
       employee,
+      identity,
       answers: parsed.data.answers,
       now,
     });
@@ -155,6 +175,14 @@ export class VoteService {
       throw new BadRequestError(validation.message!, validation.code ?? 'INVALID_ANSWERS');
     }
 
+    const lockKeys = getAllParticipationLockKeys(identity, employee);
+    if (lockKeys.length === 0) {
+      throw new ForbiddenError(
+        'A verified corporate identity (Entra OID, corporate email, or employee ID) is required to vote.',
+        'MISSING_CORPORATE_IDENTITY'
+      );
+    }
+
     const submittedAt = now.toISOString();
 
     // Anonymous ballot strictly excludes ALL voter identity fields
@@ -170,12 +198,13 @@ export class VoteService {
       submittedAt,
     };
 
-    const identityKey = getEmployeeIdentityKey(employee);
     const participation = await this.repo.submitBallotAtomic({
       pollId: poll.id,
       eventId: event.id,
       employeeRecordId: employee.id,
-      identityKey,
+      identityKey: lockKeys[0]!,
+      identityKeys: lockKeys,
+      nowIso: submittedAt,
       ballot,
     });
 
@@ -216,11 +245,19 @@ export class VoteService {
         this.repo.listScheduledReminders(pollId),
       ]);
 
-    const votedKeys = new Set(participations.map((p) => p.identityKey));
-    const votedRecordIds = new Set(participations.map((p) => p.employeeRecordId));
+    const votedKeys = new Set<string>();
+    for (const p of participations) {
+      votedKeys.add(p.identityKey);
+      if (p.identityKeys) {
+        for (const k of p.identityKeys) votedKeys.add(k);
+      }
+    }
 
     const pendingVoters = employees
-      .filter((emp) => !votedKeys.has(getEmployeeIdentityKey(emp)) && !votedRecordIds.has(emp.id))
+      .filter((emp) => {
+        const empKeys = getEmployeeIdentityKeys(emp);
+        return !empKeys.some((k) => votedKeys.has(k));
+      })
       .map((emp) => ({
         employeeRecordId: emp.id,
         employeeName: emp.employeeName,
@@ -261,9 +298,7 @@ export class VoteService {
       // Sort notes alphabetically so submission order cannot correlate with vote timestamps
       notes.sort((a, b) => a.localeCompare(b));
 
-      const denom = question.type === 'multiple_choice'
-        ? Math.max(1, totalResponses)
-        : Math.max(1, totalResponses);
+      const denom = Math.max(1, totalResponses);
 
       return {
         questionId: question.id,

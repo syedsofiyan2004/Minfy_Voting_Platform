@@ -11,7 +11,9 @@ new EventVotingStack(app, 'EventVotingPlatformStack', {
   },
   entraTenantId: process.env.ENTRA_TENANT_ID,
   entraClientId: process.env.ENTRA_CLIENT_ID,
+  cognitoDomainPrefix: process.env.COGNITO_DOMAIN_PREFIX,
   whatsappTemplateName: process.env.WHATSAPP_TEMPLATE_NAME ?? 'event_poll_invite',
   teamsAppInstalled: process.env.TEAMS_APP_INSTALLED === 'true',
+  teamsAppId: process.env.TEAMS_APP_ID,
   publicAppUrl: process.env.PUBLIC_APP_URL,
 });

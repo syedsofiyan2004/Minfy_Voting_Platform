@@ -11,15 +11,25 @@ const sampleQuestions: PollQuestion[] = [
     type: 'single_choice',
     allowNominationNote: true,
     options: [
-      { id: 'opt-a', label: 'Employee A', linkedEmployeeRecordId: 'emp-a' },
-      { id: 'opt-b', label: 'Employee B', linkedEmployeeRecordId: 'emp-b' },
+      {
+        id: 'opt-a',
+        label: 'Employee A',
+        description: 'Mentored new engineers across teams',
+        linkedEmployeeRecordId: 'emp-a',
+      },
+      {
+        id: 'opt-b',
+        label: 'Employee B',
+        description: 'Led zero-downtime platform rollout',
+        linkedEmployeeRecordId: 'emp-b',
+      },
       { id: 'opt-c', label: 'Employee C', linkedEmployeeRecordId: 'emp-c' },
     ],
   },
 ];
 
 describe('MobileVoteCard', () => {
-  it('disables self-voting option and submits selected candidate cleanly', () => {
+  it('renders nominee descriptions, disables self-voting option, and submits selected candidate cleanly', () => {
     const onSubmit = vi.fn();
     function Wrapper() {
       const [answers, setAnswers] = React.useState<
@@ -44,6 +54,7 @@ describe('MobileVoteCard', () => {
     const selfButton = screen.getByRole('button', { name: /Employee A/i });
     expect(selfButton).toBeDisabled();
     expect(screen.getByText(/self-vote disabled/i)).toBeInTheDocument();
+    expect(screen.getByText('Led zero-downtime platform rollout')).toBeInTheDocument();
 
     const submitButton = screen.getByRole('button', { name: /Submit vote/i });
     expect(submitButton).toBeDisabled();

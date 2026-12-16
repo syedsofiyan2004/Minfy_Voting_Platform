@@ -166,6 +166,7 @@ export function PollBuilderPage() {
         linkedEmployeeRecordId: emp.id,
         linkedEmployeeId: emp.employeeId,
         linkedCorporateEmail: emp.corporateEmail,
+        linkedEntraObjectId: emp.entraObjectId,
       };
       if (blankIdx >= 0) {
         const copy = [...q.options];
@@ -392,6 +393,7 @@ export function PollBuilderPage() {
                               targetEmployeeRecordId: emp?.id,
                               targetEmployeeId: emp?.employeeId,
                               targetCorporateEmail: emp?.corporateEmail,
+                              targetEntraObjectId: emp?.entraObjectId,
                             }));
                           }}
                         >
@@ -408,54 +410,77 @@ export function PollBuilderPage() {
                     {/* Options editor matching Image 2 */}
                     <div className="space-y-2">
                       <Label>Options *</Label>
-                      <div className="space-y-2">
+                      <div className="space-y-2.5">
                         {question.options.map((option, optIdx) => (
-                          <div key={option.id} className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={isPublishedOrClosed}
-                              onClick={() => moveOption(question.id, optIdx, optIdx === 0 ? 1 : -1)}
-                              title="Reorder option"
-                              className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer disabled:opacity-40"
-                            >
-                              <GripVertical className="h-4 w-4" />
-                            </button>
-                            <div className="relative flex-1">
-                              <Input
-                                placeholder={`Option ${optIdx + 1}`}
-                                value={option.label}
-                                disabled={isPublishedOrClosed || question.type === 'yes_no'}
-                                onChange={(e) =>
-                                  updateQuestion(question.id, (q) => ({
-                                    ...q,
-                                    options: q.options.map((o) =>
-                                      o.id === option.id ? { ...o, label: e.target.value } : o
-                                    ),
-                                  }))
-                                }
-                              />
-                              {option.linkedEmployeeRecordId && (
-                                <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-[#1D6CF2]">
-                                  Linked employee
-                                </span>
+                          <div key={option.id} className="space-y-1.5">
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={isPublishedOrClosed}
+                                onClick={() => moveOption(question.id, optIdx, optIdx === 0 ? 1 : -1)}
+                                title="Reorder option"
+                                className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer disabled:opacity-40"
+                              >
+                                <GripVertical className="h-4 w-4" />
+                              </button>
+                              <div className="relative flex-1">
+                                <Input
+                                  placeholder={`Option ${optIdx + 1}`}
+                                  value={option.label}
+                                  disabled={isPublishedOrClosed || question.type === 'yes_no'}
+                                  onChange={(e) =>
+                                    updateQuestion(question.id, (q) => ({
+                                      ...q,
+                                      options: q.options.map((o) =>
+                                        o.id === option.id ? { ...o, label: e.target.value } : o
+                                      ),
+                                    }))
+                                  }
+                                />
+                                {option.linkedEmployeeRecordId && (
+                                  <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-[#1D6CF2]">
+                                    Linked employee
+                                  </span>
+                                )}
+                              </div>
+                              {question.type !== 'yes_no' && !isPublishedOrClosed && (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon"
+                                  disabled={question.options.length <= 2}
+                                  aria-label="Remove option"
+                                  onClick={() =>
+                                    updateQuestion(question.id, (q) => ({
+                                      ...q,
+                                      options: q.options.filter((o) => o.id !== option.id),
+                                    }))
+                                  }
+                                >
+                                  <Trash2 className="h-4 w-4 text-slate-400 hover:text-rose-600" />
+                                </Button>
                               )}
                             </div>
-                            {question.type !== 'yes_no' && !isPublishedOrClosed && (
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon"
-                                disabled={question.options.length <= 2}
-                                aria-label="Remove option"
-                                onClick={() =>
-                                  updateQuestion(question.id, (q) => ({
-                                    ...q,
-                                    options: q.options.filter((o) => o.id !== option.id),
-                                  }))
-                                }
-                              >
-                                <Trash2 className="h-4 w-4 text-slate-400 hover:text-rose-600" />
-                              </Button>
+                            {question.type !== 'yes_no' && (
+                              <div className="pl-8 pr-10">
+                                <Input
+                                  className="h-8 text-xs text-slate-600"
+                                  placeholder="Optional nominee description visible to voters (e.g. role or achievement)"
+                                  maxLength={300}
+                                  value={option.description ?? ''}
+                                  disabled={isPublishedOrClosed}
+                                  onChange={(e) =>
+                                    updateQuestion(question.id, (q) => ({
+                                      ...q,
+                                      options: q.options.map((o) =>
+                                        o.id === option.id
+                                          ? { ...o, description: e.target.value || undefined }
+                                          : o
+                                      ),
+                                    }))
+                                  }
+                                />
+                              </div>
                             )}
                           </div>
                         ))}
