@@ -1,0 +1,38 @@
+{
+  "description": "Least-privilege Microsoft Graph Application permissions required by the EventVote Microsoft Teams proactive notification Entra ID app registration. Admin consent is required; employee Microsoft Entra SSO login alone never grants Teams messaging permission.",
+  "requiredResourceAccess": [
+    {
+      "resourceAppId": "00000003-0000-0000-c000-000000000000",
+      "resourceDisplayName": "Microsoft Graph",
+      "resourceAccess": [
+        {
+          "id": "a267235f-af13-44dc-8385-c1dc93023186",
+          "type": "Role",
+          "value": "TeamsActivity.Send",
+          "purpose": "Send personal Teams activity feed notifications (pollPublished, pollReminder) via POST /v1.0/users/{id}/teamwork/sendActivityNotification."
+        },
+        {
+          "id": "75359482-378d-4052-8f01-80520e7db3cd",
+          "type": "Role",
+          "value": "TeamsAppInstallation.ReadForUser.All",
+          "purpose": "Verify the EventVote Teams app is installed for a recipient before sending via GET /v1.0/users/{id}/teamwork/installedApps."
+        },
+        {
+          "id": "df021288-bdef-4463-88db-98f22de89214",
+          "type": "Role",
+          "value": "User.Read.All",
+          "purpose": "Resolve verified Microsoft Entra object IDs from authoritative corporate email or employeeId when not yet cached on the event roster."
+        }
+      ]
+    }
+  ],
+  "secretsManagerSchema": {
+    "secretNameOutput": "TeamsSecretArn",
+    "requiredKeys": [
+      "clientId",
+      "clientSecret",
+      "tenantId",
+      "teamsAppId"
+    ]
+  }
+}
