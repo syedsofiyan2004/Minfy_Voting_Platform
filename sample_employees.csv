@@ -1,0 +1,4 @@
+employee_name,mobile_number,corporate_email,employee_id
+Example Employee A,+12025550101,employee.a@example.com,EMP-001
+Example Employee B,+12025550102,employee.b@example.com,EMP-002
+Example Employee C,+12025550103,employee.c@example.com,EMP-003

@@ -1,0 +1,349 @@
+import type {
+  AuthIdentity,
+  BallotAnswer,
+  EmployeeRecord,
+  EventRecord,
+  PollOption,
+  PollQuestion,
+  PollRecord,
+} from './types.js';
+
+export function normalizeEmail(email: string | undefined): string | undefined {
+  if (!email) return undefined;
+  const trimmed = email.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function normalizeEmployeeId(employeeId: string | undefined): string | undefined {
+  if (!employeeId) return undefined;
+  const trimmed = employeeId.trim().toUpperCase();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Matches an authenticated corporate identity to an event's employee roster.
+ * Authoritative corporate identities ONLY: Entra Object ID, corporate email, or employee ID.
+ * NEVER matches on display name or phone number alone.
+ */
+export function matchEmployeeIdentity(
+  identity: Pick<AuthIdentity, 'entraObjectId' | 'corporateEmail' | 'employeeId'>,
+  employees: EmployeeRecord[]
+): EmployeeRecord | undefined {
+  const oid = identity.entraObjectId?.trim();
+  const email = normalizeEmail(identity.corporateEmail);
+  const empId = normalizeEmployeeId(identity.employeeId);
+
+  if (!oid && !email && !empId) {
+    return undefined;
+  }
+
+  if (oid) {
+    const byOid = employees.find((e) => e.entraObjectId && e.entraObjectId === oid);
+    if (byOid) return byOid;
+  }
+
+  if (email) {
+    const byEmail = employees.find((e) => normalizeEmail(e.corporateEmail) === email);
+    if (byEmail) return byEmail;
+  }
+
+  if (empId) {
+    const byEmpId = employees.find((e) => normalizeEmployeeId(e.employeeId) === empId);
+    if (byEmpId) return byEmpId;
+  }
+
+  return undefined;
+}
+
+/**
+ * Canonical, stable participation lock key derived from the matched employee record.
+ */
+export function getEmployeeIdentityKey(employee: EmployeeRecord): string {
+  if (employee.entraObjectId) return `oid:${employee.entraObjectId}`;
+  if (employee.corporateEmail) return `email:${employee.corporateEmail.toLowerCase()}`;
+  if (employee.employeeId) return `empid:${employee.employeeId.toUpperCase()}`;
+  return `rec:${employee.id}`;
+}
+
+export function isOptionLinkedToEmployee(option: PollOption, employee: EmployeeRecord): boolean {
+  if (option.linkedEmployeeRecordId && option.linkedEmployeeRecordId === employee.id) {
+    return true;
+  }
+  const optEmpId = normalizeEmployeeId(option.linkedEmployeeId);
+  const empId = normalizeEmployeeId(employee.employeeId);
+  if (optEmpId && empId && optEmpId === empId) {
+    return true;
+  }
+  const optEmail = normalizeEmail(option.linkedCorporateEmail);
+  const empEmail = normalizeEmail(employee.corporateEmail);
+  if (optEmail && empEmail && optEmail === empEmail) {
+    return true;
+  }
+  return false;
+}
+
+export function isQuestionTargetingEmployee(question: PollQuestion, employee: EmployeeRecord): boolean {
+  if (question.targetEmployeeRecordId && question.targetEmployeeRecordId === employee.id) {
+    return true;
+  }
+  const targetEmpId = normalizeEmployeeId(question.targetEmployeeId);
+  const empId = normalizeEmployeeId(employee.employeeId);
+  if (targetEmpId && empId && targetEmpId === empId) {
+    return true;
+  }
+  const targetEmail = normalizeEmail(question.targetCorporateEmail);
+  const empEmail = normalizeEmail(employee.corporateEmail);
+  if (targetEmail && empEmail && targetEmail === empEmail) {
+    return true;
+  }
+  return false;
+}
+
+export function findSelfRestrictedItems(
+  poll: PollRecord,
+  employee: EmployeeRecord
+): { selfOptionIds: string[]; selfTargetQuestionIds: string[] } {
+  const selfOptionIds: string[] = [];
+  const selfTargetQuestionIds: string[] = [];
+
+  for (const question of poll.questions) {
+    if (isQuestionTargetingEmployee(question, employee)) {
+      selfTargetQuestionIds.push(question.id);
+    }
+    for (const option of question.options) {
+      if (isOptionLinkedToEmployee(option, employee)) {
+        selfOptionIds.push(option.id);
+      }
+    }
+  }
+
+  return { selfOptionIds, selfTargetQuestionIds };
+}
+
+export interface BallotValidationResult {
+  valid: boolean;
+  code?:
+    | 'EVENT_CLOSED'
+    | 'POLL_NOT_PUBLISHED'
+    | 'POLL_CLOSED'
+    | 'DEADLINE_PASSED'
+    | 'INVALID_ANSWERS'
+    | 'SELF_VOTE_FORBIDDEN';
+  message?: string;
+}
+
+export function validateBallotSubmission(params: {
+  event: EventRecord;
+  poll: PollRecord;
+  employee: EmployeeRecord;
+  answers: BallotAnswer[];
+  now?: Date;
+}): BallotValidationResult {
+  const { event, poll, employee, answers, now = new Date() } = params;
+
+  if (event.status === 'closed' || now.getTime() > Date.parse(event.closingTime)) {
+    return {
+      valid: false,
+      code: 'EVENT_CLOSED',
+      message: 'This event has closed and no longer accepts votes.',
+    };
+  }
+
+  if (poll.status === 'draft') {
+    return {
+      valid: false,
+      code: 'POLL_NOT_PUBLISHED',
+      message: 'This poll has not been published yet.',
+    };
+  }
+
+  if (poll.status === 'closed') {
+    return {
+      valid: false,
+      code: 'POLL_CLOSED',
+      message: 'This poll is closed.',
+    };
+  }
+
+  if (now.getTime() > Date.parse(poll.deadline)) {
+    return {
+      valid: false,
+      code: 'DEADLINE_PASSED',
+      message: 'The voting deadline for this poll has passed.',
+    };
+  }
+
+  const answerMap = new Map<string, BallotAnswer>();
+  for (const ans of answers) {
+    if (answerMap.has(ans.questionId)) {
+      return {
+        valid: false,
+        code: 'INVALID_ANSWERS',
+        message: `Duplicate answer submitted for question ${ans.questionId}.`,
+      };
+    }
+    answerMap.set(ans.questionId, ans);
+  }
+
+  for (const question of poll.questions) {
+    const targetedSelf = isQuestionTargetingEmployee(question, employee);
+    const ans = answerMap.get(question.id);
+
+    if (targetedSelf) {
+      if (ans && ans.selectedOptionIds.length > 0) {
+        return {
+          valid: false,
+          code: 'SELF_VOTE_FORBIDDEN',
+          message: 'Self-voting is not allowed on a question explicitly targeting you.',
+        };
+      }
+      continue;
+    }
+
+    if (!ans) {
+      return {
+        valid: false,
+        code: 'INVALID_ANSWERS',
+        message: `Missing answer for question: "${question.prompt}".`,
+      };
+    }
+
+    const uniqueSelected = new Set(ans.selectedOptionIds);
+    if (uniqueSelected.size !== ans.selectedOptionIds.length) {
+      return {
+        valid: false,
+        code: 'INVALID_ANSWERS',
+        message: 'Duplicate options selected in the same question.',
+      };
+    }
+
+    if ((question.type === 'yes_no' || question.type === 'single_choice') && ans.selectedOptionIds.length !== 1) {
+      return {
+        valid: false,
+        code: 'INVALID_ANSWERS',
+        message: `Question "${question.prompt}" requires exactly one selection.`,
+      };
+    }
+
+    if (question.type === 'multiple_choice') {
+      if (ans.selectedOptionIds.length < 1) {
+        return {
+          valid: false,
+          code: 'INVALID_ANSWERS',
+          message: `Question "${question.prompt}" requires at least one selection.`,
+        };
+      }
+      if (question.maxSelections && ans.selectedOptionIds.length > question.maxSelections) {
+        return {
+          valid: false,
+          code: 'INVALID_ANSWERS',
+          message: `Question "${question.prompt}" allows at most ${question.maxSelections} selections.`,
+        };
+      }
+    }
+
+    const optionById = new Map(question.options.map((o) => [o.id, o]));
+    for (const optionId of ans.selectedOptionIds) {
+      const option = optionById.get(optionId);
+      if (!option) {
+        return {
+          valid: false,
+          code: 'INVALID_ANSWERS',
+          message: `Invalid option "${optionId}" for question "${question.prompt}".`,
+        };
+      }
+      if (isOptionLinkedToEmployee(option, employee)) {
+        return {
+          valid: false,
+          code: 'SELF_VOTE_FORBIDDEN',
+          message: 'You cannot vote for yourself.',
+        };
+      }
+    }
+
+    if (ans.nominationNote && !question.allowNominationNote) {
+      return {
+        valid: false,
+        code: 'INVALID_ANSWERS',
+        message: `Nomination notes are not enabled for question "${question.prompt}".`,
+      };
+    }
+  }
+
+  // Reject unknown question IDs
+  const validQuestionIds = new Set(poll.questions.map((q) => q.id));
+  for (const questionId of answerMap.keys()) {
+    if (!validQuestionIds.has(questionId)) {
+      return {
+        valid: false,
+        code: 'INVALID_ANSWERS',
+        message: `Unknown question ID: ${questionId}`,
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
+export function validatePollDeadline(
+  pollDeadline: string,
+  eventClosingTime: string
+): { valid: boolean; message?: string } {
+  const pollMs = Date.parse(pollDeadline);
+  const eventMs = Date.parse(eventClosingTime);
+  if (Number.isNaN(pollMs) || Number.isNaN(eventMs)) {
+    return { valid: false, message: 'Invalid deadline or event closing time.' };
+  }
+  if (pollMs > eventMs) {
+    return {
+      valid: false,
+      message: 'Poll deadline cannot be later than the event closing time.',
+    };
+  }
+  return { valid: true };
+}
+
+/**
+ * Prevents edits to published or closed polls that would invalidate existing ballots.
+ */
+export function checkPublishedPollEditAllowed(
+  existing: PollRecord,
+  patch: { title?: string; description?: string; deadline?: string; questions?: PollQuestion[] }
+): { allowed: boolean; message?: string } {
+  if (existing.status === 'draft') {
+    return { allowed: true };
+  }
+
+  if (existing.status === 'closed') {
+    return {
+      allowed: false,
+      message: 'Closed polls cannot be modified.',
+    };
+  }
+
+  // Active (published) poll: block any structural question/option changes
+  if (patch.questions !== undefined) {
+    const existingSerialized = JSON.stringify(existing.questions);
+    const nextSerialized = JSON.stringify(patch.questions);
+    if (existingSerialized !== nextSerialized) {
+      return {
+        allowed: false,
+        message:
+          'Questions, question types, and options cannot be edited after a poll is published because doing so would invalidate submitted ballots.',
+      };
+    }
+  }
+
+  return { allowed: true };
+}
+
+export function canHandlerAccessEvent(identity: AuthIdentity, event: EventRecord): boolean {
+  if (identity.role === 'admin') return true;
+  if (identity.role !== 'handler') return false;
+  if (event.ownerId === identity.subject) return true;
+  if (event.assignedHandlerIds.includes(identity.subject)) return true;
+  if (identity.corporateEmail && event.assignedHandlerIds.includes(identity.corporateEmail.toLowerCase())) {
+    return true;
+  }
+  return false;
+}
