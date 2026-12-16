@@ -245,21 +245,34 @@ export function PollResultsPage() {
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-2 text-xs">
-                <div className="flex justify-between py-1 border-b border-slate-100">
+                <div className="flex justify-between gap-2 py-1 border-b border-slate-100">
                   <span className="text-slate-600">WhatsApp</span>
-                  <span className="tabular-nums text-slate-800">
-                    {report.deliverySummary.byChannel.whatsapp.delivered +
-                      report.deliverySummary.byChannel.whatsapp.sent}{' '}
-                    sent · {report.deliverySummary.byChannel.whatsapp.skipped} skipped ·{' '}
+                  <span className="tabular-nums text-slate-800 text-right">
+                    {report.deliverySummary.byChannel.whatsapp.delivered} delivered
+                    {report.deliverySummary.byChannel.whatsapp.read > 0
+                      ? ` (${report.deliverySummary.byChannel.whatsapp.read} read)`
+                      : ''}
+                    {report.deliverySummary.byChannel.whatsapp.sent > 0
+                      ? ` · ${report.deliverySummary.byChannel.whatsapp.sent} sent`
+                      : ''}
+                    {report.deliverySummary.byChannel.whatsapp.queued > 0
+                      ? ` · ${report.deliverySummary.byChannel.whatsapp.queued} queued`
+                      : ''}{' '}
+                    · {report.deliverySummary.byChannel.whatsapp.skipped} skipped ·{' '}
                     {report.deliverySummary.byChannel.whatsapp.failed} failed
                   </span>
                 </div>
-                <div className="flex justify-between py-1">
+                <div className="flex justify-between gap-2 py-1">
                   <span className="text-slate-600">Microsoft Teams</span>
-                  <span className="tabular-nums text-slate-800">
-                    {report.deliverySummary.byChannel.teams.delivered +
-                      report.deliverySummary.byChannel.teams.sent}{' '}
-                    sent · {report.deliverySummary.byChannel.teams.skipped} skipped ·{' '}
+                  <span className="tabular-nums text-slate-800 text-right">
+                    {report.deliverySummary.byChannel.teams.delivered} delivered
+                    {report.deliverySummary.byChannel.teams.sent > 0
+                      ? ` · ${report.deliverySummary.byChannel.teams.sent} sent`
+                      : ''}
+                    {report.deliverySummary.byChannel.teams.queued > 0
+                      ? ` · ${report.deliverySummary.byChannel.teams.queued} queued`
+                      : ''}{' '}
+                    · {report.deliverySummary.byChannel.teams.skipped} skipped ·{' '}
                     {report.deliverySummary.byChannel.teams.failed} failed
                   </span>
                 </div>

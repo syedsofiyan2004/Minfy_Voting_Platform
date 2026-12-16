@@ -145,11 +145,21 @@ export async function handleApiRequest(
         const payload = parseJsonBody(rawBody);
         const events = extractWhatsAppStatusEvents(payload);
         let updated = 0;
+        let duplicates = 0;
+        let outOfOrder = 0;
+        let unknown = 0;
         for (const ev of events) {
           const res = await container.notificationService.applyWhatsAppDeliveryStatus(ev);
-          if (res.updated) updated += 1;
+          if (res.outcome === 'updated') updated += 1;
+          else if (res.outcome === 'duplicate') duplicates += 1;
+          else if (res.outcome === 'out_of_order') outOfOrder += 1;
+          else unknown += 1;
         }
-        return jsonResponse(200, { received: events.length, updated }, baseHeaders);
+        return jsonResponse(
+          200,
+          { received: events.length, updated, duplicates, outOfOrder, unknown },
+          baseHeaders
+        );
       }
     }
 

@@ -12,6 +12,14 @@ export interface AtomicBallotWriteInput {
   pollId: string;
   eventId: string;
   employeeRecordId: string;
+  /** Observed updatedAt timestamp of the matched employee record to guard against concurrent roster edits */
+  expectedEmployeeUpdatedAt: string;
+  /** Observed authoritative corporate identity fields of the matched employee record */
+  expectedEmployeeIdentity: {
+    entraObjectId?: string;
+    corporateEmail?: string;
+    employeeId?: string;
+  };
   /** Primary canonical verified identity key (prefers Entra OID -> email -> employeeId) */
   identityKey: string;
   /** All verified corporate identity keys to lock atomically against duplicate voting */
@@ -84,7 +92,7 @@ export interface Repository {
     patch: Partial<
       Pick<
         NotificationDeliveryRecord,
-        'status' | 'attempts' | 'providerMessageId' | 'reason' | 'updatedAt'
+        'status' | 'attempts' | 'providerMessageId' | 'providerStatusTimestamp' | 'reason' | 'updatedAt'
       >
     >
   ): Promise<void>;

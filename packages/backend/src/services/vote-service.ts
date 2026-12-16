@@ -202,6 +202,12 @@ export class VoteService {
       pollId: poll.id,
       eventId: event.id,
       employeeRecordId: employee.id,
+      expectedEmployeeUpdatedAt: employee.updatedAt,
+      expectedEmployeeIdentity: {
+        entraObjectId: employee.entraObjectId,
+        corporateEmail: employee.corporateEmail,
+        employeeId: employee.employeeId,
+      },
       identityKey: lockKeys[0]!,
       identityKeys: lockKeys,
       nowIso: submittedAt,

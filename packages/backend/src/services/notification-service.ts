@@ -99,7 +99,12 @@ export class NotificationService {
     if (!poll || poll.eventId !== eventId) {
       throw new NotFoundError('Poll not found.', 'POLL_NOT_FOUND');
     }
-    if (poll.status !== 'active' || Date.now() > Date.parse(poll.deadline)) {
+    if (
+      event.status !== 'active' ||
+      Date.now() > Date.parse(event.closingTime) ||
+      poll.status !== 'active' ||
+      Date.now() > Date.parse(poll.deadline)
+    ) {
       throw new ConflictError(
         'Reminders can only be sent for active polls before their deadline.',
         'POLL_NOT_ACTIVE'
@@ -208,7 +213,12 @@ export class NotificationService {
     if (!event || !poll) {
       return { enqueued: 0, skippedReason: 'EVENT_OR_POLL_MISSING' };
     }
-    if (poll.status !== 'active' || event.status === 'closed' || Date.now() > Date.parse(poll.deadline)) {
+    if (
+      poll.status !== 'active' ||
+      event.status !== 'active' ||
+      Date.now() > Date.parse(poll.deadline) ||
+      Date.now() > Date.parse(event.closingTime)
+    ) {
       if (reminder && reminder.status === 'scheduled') {
         await this.repo.updateScheduledReminder({
           ...reminder,
@@ -256,7 +266,12 @@ export class NotificationService {
     if (!poll || poll.eventId !== eventId) {
       throw new NotFoundError('Poll not found.', 'POLL_NOT_FOUND');
     }
-    if (poll.status !== 'active' || Date.now() > Date.parse(poll.deadline)) {
+    if (
+      event.status !== 'active' ||
+      Date.now() > Date.parse(event.closingTime) ||
+      poll.status !== 'active' ||
+      Date.now() > Date.parse(poll.deadline)
+    ) {
       throw new ConflictError('Cannot retry deliveries for a closed or expired poll.', 'POLL_NOT_ACTIVE');
     }
 
@@ -304,34 +319,55 @@ export class NotificationService {
 
   /**
    * Applies a verified Meta WhatsApp delivery-status webhook event to the matching job.
-   * Ignores unknown message IDs and prevents out-of-order status regression.
+   * Ignores unknown message IDs, deduplicates repeated events, and prevents out-of-order
+   * status regression (both by lifecycle rank and provider-reported event timestamp).
    */
   async applyWhatsAppDeliveryStatus(params: {
     providerMessageId: string;
     status: 'sent' | 'delivered' | 'read' | 'failed';
     reason?: string;
     timestamp?: string;
-  }): Promise<{ updated: boolean }> {
+  }): Promise<{ updated: boolean; outcome: 'updated' | 'duplicate' | 'out_of_order' | 'unknown' }> {
     const job = await this.repo.getNotificationJobByProviderMessageId(params.providerMessageId);
     if (!job || job.channel !== 'whatsapp') {
-      return { updated: false };
+      return { updated: false, outcome: 'unknown' };
+    }
+
+    // Exact duplicate of the current status (e.g. Meta webhook retry)
+    if (job.status === params.status) {
+      return { updated: false, outcome: 'duplicate' };
+    }
+
+    // Reject events with a strictly older provider timestamp than an already-applied webhook event
+    if (job.providerStatusTimestamp && params.timestamp) {
+      const incomingTs = Date.parse(params.timestamp);
+      const currentTs = Date.parse(job.providerStatusTimestamp);
+      if (Number.isFinite(incomingTs) && Number.isFinite(currentTs) && incomingTs < currentTs) {
+        return { updated: false, outcome: 'out_of_order' };
+      }
     }
 
     const currentRank = DELIVERY_STATUS_RANK[job.status] ?? 0;
     const incomingRank = DELIVERY_STATUS_RANK[params.status] ?? 0;
 
-    // Do not regress a delivered/read message back to sent; allow failed unless already delivered/read
     if (params.status === 'failed') {
+      // Never overwrite a confirmed delivered or read message with failed
       if (currentRank >= (DELIVERY_STATUS_RANK.delivered ?? 4)) {
-        return { updated: false };
+        return { updated: false, outcome: 'out_of_order' };
+      }
+    } else if (job.status === 'failed') {
+      // Never regress a failed delivery back to 'sent' (an earlier Meta lifecycle state)
+      if (params.status === 'sent') {
+        return { updated: false, outcome: 'out_of_order' };
       }
     } else if (incomingRank <= currentRank) {
-      return { updated: false };
+      return { updated: false, outcome: 'out_of_order' };
     }
 
     await this.repo.updateNotificationJob(job.pollId, job.id, {
       status: params.status,
       reason: params.reason ?? job.reason,
+      providerStatusTimestamp: params.timestamp ?? job.providerStatusTimestamp,
       updatedAt: params.timestamp ?? new Date().toISOString(),
     });
 
@@ -341,7 +377,7 @@ export class NotificationService {
       status: params.status,
     });
 
-    return { updated: true };
+    return { updated: true, outcome: 'updated' };
   }
 
   async getDeliverySummary(pollId: string): Promise<DeliverySummary> {
@@ -351,15 +387,19 @@ export class NotificationService {
       queued: 0,
       sent: 0,
       delivered: 0,
+      read: 0,
       failed: 0,
       skipped: 0,
       byChannel: {
-        whatsapp: { queued: 0, sent: 0, delivered: 0, failed: 0, skipped: 0 },
-        teams: { queued: 0, sent: 0, delivered: 0, failed: 0, skipped: 0 },
+        whatsapp: { queued: 0, sent: 0, delivered: 0, read: 0, failed: 0, skipped: 0 },
+        teams: { queued: 0, sent: 0, delivered: 0, read: 0, failed: 0, skipped: 0 },
       },
+      byStatus: {},
+      skipReasons: {},
     };
 
     for (const job of jobs) {
+      summary.byStatus[job.status] = (summary.byStatus[job.status] ?? 0) + 1;
       const ch = summary.byChannel[job.channel];
       if (job.status === 'queued' || job.status === 'sending') {
         summary.queued += 1;
@@ -367,15 +407,21 @@ export class NotificationService {
       } else if (job.status === 'sent') {
         summary.sent += 1;
         ch.sent += 1;
-      } else if (job.status === 'delivered' || job.status === 'read') {
+      } else if (job.status === 'delivered') {
         summary.delivered += 1;
         ch.delivered += 1;
+      } else if (job.status === 'read') {
+        summary.delivered += 1;
+        summary.read += 1;
+        ch.delivered += 1;
+        ch.read += 1;
       } else if (job.status === 'failed') {
         summary.failed += 1;
         ch.failed += 1;
       } else {
         summary.skipped += 1;
         ch.skipped += 1;
+        summary.skipReasons[job.status] = (summary.skipReasons[job.status] ?? 0) + 1;
       }
     }
 

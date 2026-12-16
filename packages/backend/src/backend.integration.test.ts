@@ -266,13 +266,24 @@ describe('Event Voting Platform end-to-end backend security & workflow', () => {
     expect(waLinks).toEqual(new Set([`https://events.example.com/vote/${pollId}`]));
     expect(teamsLinks).toEqual(new Set([`https://events.example.com/vote/${pollId}`]));
 
-    // Employee C had whatsappOptIn=false -> skipped_opt_out
+    // Employee C had whatsappOptIn=false -> skipped_opt_out before calling WhatsApp adapter
+    const deliveriesRes = await request('GET', `/api/events/${eventId}/polls/${pollId}/deliveries`, {
+      user: 'handler-1',
+    });
+    expect(deliveriesRes.statusCode).toBe(200);
+    const deliveries = deliveriesRes.json.deliveries as Array<{
+      employeeRecordId: string;
+      channel: string;
+      status: string;
+    }>;
+    expect(waAdapter.outbox.find((e) => e.envelope.employee.employeeId === 'EMP-003')).toBeUndefined();
     expect(
-      waAdapter.outbox.find((e) => e.envelope.employee.employeeId === 'EMP-003')?.result.status
+      deliveries.find((d) => d.employeeRecordId === empC.id && d.channel === 'whatsapp')?.status
     ).toBe('skipped_opt_out');
-    // Employee B had teamsAuthorized=false -> skipped_no_teams_consent
+    // Employee B had teamsAuthorized=false -> skipped_no_teams_consent before calling Teams adapter
+    expect(teamsAdapter.outbox.find((e) => e.envelope.employee.employeeId === 'EMP-002')).toBeUndefined();
     expect(
-      teamsAdapter.outbox.find((e) => e.envelope.employee.employeeId === 'EMP-002')?.result.status
+      deliveries.find((d) => d.employeeRecordId === empB.id && d.channel === 'teams')?.status
     ).toBe('skipped_no_teams_consent');
     // Employee C had missing entraObjectId -> skipped_missing_entra_oid
     expect(
@@ -401,7 +412,14 @@ describe('Event Voting Platform end-to-end backend security & workflow', () => {
       channels: ['whatsapp'],
     });
     expect(execRes.enqueued).toBe(1); // still only Employee C
-    expect(waAdapter.outbox[0]?.envelope.employee.employeeId).toBe('EMP-003');
+    // Employee C has whatsappOptIn=false, so processor skips before invoking WhatsApp adapter
+    expect(waAdapter.outbox).toHaveLength(0);
+    const schedDeliveries = await container.repo.listNotificationJobs(pollId);
+    const schedJob = schedDeliveries.find((j) =>
+      j.idempotencyKey.includes(`:reminder:sched_${reminderId}:`)
+    );
+    expect(schedJob?.employeeRecordId).toBe(empC.id);
+    expect(schedJob?.status).toBe('skipped_opt_out');
 
     // 13. Results report & CSV export: aggregate counts only, zero voter-to-choice exposure
     const resultsRes = await request('GET', `/api/events/${eventId}/polls/${pollId}/results`, {
