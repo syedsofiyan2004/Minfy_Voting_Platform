@@ -30,6 +30,7 @@ new EventVotingStack(app, stackName, {
   entraOidcSecretArn: optionalEnv(process.env.ENTRA_OIDC_SECRET_ARN),
   cognitoDomainPrefix: optionalEnv(process.env.COGNITO_DOMAIN_PREFIX),
   whatsappTemplateName: optionalEnv(process.env.WHATSAPP_TEMPLATE_NAME) ?? 'event_poll_invite',
+  whatsappTemplateLanguage: optionalEnv(process.env.WHATSAPP_TEMPLATE_LANGUAGE) ?? 'en',
   teamsAppInstalled: process.env.TEAMS_APP_INSTALLED === 'true',
   teamsAppId: optionalEnv(process.env.TEAMS_APP_ID),
   publicAppUrl: optionalEnv(process.env.PUBLIC_APP_URL),

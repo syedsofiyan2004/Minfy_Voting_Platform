@@ -19,6 +19,7 @@ import * as scheduler from 'aws-cdk-lib/aws-scheduler';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { Construct } from 'constructs';
+import { resolveEntraFederationConfig } from './entra-config.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,15 +32,17 @@ export interface EventVotingStackProps extends cdk.StackProps {
   /** Entra App Registration Client ID (non-secret identifier) */
   entraClientId?: string;
   /**
-   * Optional ARN of a pre-provisioned AWS Secrets Manager secret containing the
-   * Microsoft Entra ID OIDC client secret (plain string). Required for live Entra
-   * federation so Cognito is never wired to an auto-generated placeholder secret.
+   * Complete ARN of a pre-provisioned AWS Secrets Manager secret (same account and region)
+   * containing the Microsoft Entra ID OIDC client secret as a plain string. Required whenever
+   * entraTenantId / entraClientId are set; synthesis fails otherwise.
    */
   entraOidcSecretArn?: string;
   /** Cognito Hosted UI domain prefix (must be globally unique per region) */
   cognitoDomainPrefix?: string;
   /** Approved WhatsApp template name */
   whatsappTemplateName?: string;
+  /** Language code of the approved WhatsApp template (e.g. 'en', 'en_US') */
+  whatsappTemplateLanguage?: string;
   /** Whether the Microsoft Teams notification app is tenant-installed and authorized */
   teamsAppInstalled?: boolean;
   /** Microsoft Teams catalog / manifest app ID (non-secret identifier) */
@@ -99,7 +102,32 @@ export class EventVotingStack extends cdk.Stack {
       enforceSSL: true,
       versioned: true,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
+      // Current objects (hashed assets of retained releases) never expire here; old releases are
+      // pruned explicitly by scripts/frontend-release.mjs, which leaves recoverable noncurrent versions.
+      lifecycleRules: [
+        {
+          id: 'ExpireNoncurrentFrontendVersions',
+          noncurrentVersionExpiration: cdk.Duration.days(90),
+          noncurrentVersionsToRetain: 5,
+          abortIncompleteMultipartUploadAfter: cdk.Duration.days(7),
+        },
+        {
+          id: 'RemoveExpiredDeleteMarkers',
+          expiredObjectDeleteMarker: true,
+        },
+      ],
     });
+
+    // Release snapshots (releases/<id>/...) are operator-only rollback material, never served publicly.
+    frontendBucket.addToResourcePolicy(
+      new iam.PolicyStatement({
+        sid: 'DenyCloudFrontReadOfReleaseSnapshots',
+        effect: iam.Effect.DENY,
+        principals: [new iam.ServicePrincipal('cloudfront.amazonaws.com')],
+        actions: ['s3:GetObject'],
+        resources: [frontendBucket.arnForObjects('releases/*')],
+      })
+    );
 
     const securityHeadersPolicy = new cloudfront.ResponseHeadersPolicy(
       this,
@@ -198,25 +226,29 @@ export class EventVotingStack extends cdk.Stack {
 
     const supportedProviders: cognito.UserPoolClientIdentityProvider[] = [];
 
-    if (Boolean(props.entraTenantId) !== Boolean(props.entraClientId)) {
+    const entraFederation = resolveEntraFederationConfig({
+      tenantId: props.entraTenantId,
+      clientId: props.entraClientId,
+      secretArn: props.entraOidcSecretArn,
+      stackAccount: this.account,
+      stackRegion: this.region,
+    });
+
+    const whatsappTemplateLanguage = props.whatsappTemplateLanguage ?? 'en';
+    if (!/^[a-z]{2,3}(_[A-Z]{2})?$/.test(whatsappTemplateLanguage)) {
       throw new Error(
-        'Both entraTenantId and entraClientId must be provided together to enable Microsoft Entra ID OIDC federation.'
+        `whatsappTemplateLanguage "${whatsappTemplateLanguage}" is not a valid WhatsApp template language code (e.g. "en" or "en_US").`
       );
     }
 
-    // Secrets Manager: import pre-provisioned Entra OIDC secret when provided, otherwise
-    // create a retained placeholder secret (populated out-of-band by IT/Security; never hardcoded).
-    const entraOidcSecret: secretsmanager.ISecret = props.entraOidcSecretArn
+    // The Entra OIDC client secret is always pre-provisioned out-of-band and imported by ARN.
+    const entraOidcSecret: secretsmanager.ISecret | undefined = entraFederation
       ? secretsmanager.Secret.fromSecretCompleteArn(
           this,
           'EntraOidcClientSecret',
-          props.entraOidcSecretArn
+          entraFederation.secretArn
         )
-      : new secretsmanager.Secret(this, 'EntraOidcClientSecret', {
-          description:
-            'Microsoft Entra ID OIDC client secret for Cognito federation (pre-provision via ENTRA_OIDC_SECRET_ARN before enabling live federation)',
-          removalPolicy: cdk.RemovalPolicy.RETAIN,
-        });
+      : undefined;
 
     const whatsappSecret = new secretsmanager.Secret(this, 'WhatsAppCloudSecret', {
       description:
@@ -231,13 +263,14 @@ export class EventVotingStack extends cdk.Stack {
     });
 
     let entraProvider: cognito.UserPoolIdentityProviderOidc | undefined;
-    if (props.entraTenantId && props.entraClientId) {
+    if (entraFederation && entraOidcSecret) {
       entraProvider = new cognito.UserPoolIdentityProviderOidc(this, 'MicrosoftEntraIdp', {
         userPool: this.userPool,
         name: 'MicrosoftEntraID',
-        clientId: props.entraClientId,
+        clientId: entraFederation.clientId,
+        // Resolved by CloudFormation as a {{resolve:secretsmanager:...}} dynamic reference; never in the template.
         clientSecret: entraOidcSecret.secretValue.unsafeUnwrap(),
-        issuerUrl: `https://login.microsoftonline.com/${props.entraTenantId}/v2.0`,
+        issuerUrl: `https://login.microsoftonline.com/${entraFederation.tenantId}/v2.0`,
         scopes: ['openid', 'profile', 'email'],
         attributeRequestMethod: cognito.OidcAttributeRequestMethod.GET,
         attributeMapping: {
@@ -328,10 +361,10 @@ export class EventVotingStack extends cdk.Stack {
       REMINDER_SCHEDULE_GROUP: reminderScheduleGroup.name!,
       WHATSAPP_SECRET_ARN: whatsappSecret.secretArn,
       WHATSAPP_TEMPLATE_NAME: props.whatsappTemplateName ?? 'event_poll_invite',
-      WHATSAPP_TEMPLATE_LANGUAGE: 'en',
+      WHATSAPP_TEMPLATE_LANGUAGE: whatsappTemplateLanguage,
       TEAMS_SECRET_ARN: teamsSecret.secretArn,
       TEAMS_APP_INSTALLED: String(props.teamsAppInstalled ?? false),
-      TEAMS_TENANT_ID: props.entraTenantId ?? '',
+      TEAMS_TENANT_ID: entraFederation?.tenantId ?? '',
       TEAMS_APP_ID: props.teamsAppId ?? '',
     };
 
@@ -532,7 +565,10 @@ export class EventVotingStack extends cdk.Stack {
     });
     new cdk.CfnOutput(this, 'DynamoTableName', { value: this.table.tableName });
     new cdk.CfnOutput(this, 'FrontendBucketName', { value: frontendBucket.bucketName });
-    new cdk.CfnOutput(this, 'EntraOidcSecretArn', { value: entraOidcSecret.secretArn });
+    new cdk.CfnOutput(this, 'EntraFederation', { value: entraFederation ? 'enabled' : 'disabled' });
+    if (entraOidcSecret) {
+      new cdk.CfnOutput(this, 'EntraOidcSecretArn', { value: entraOidcSecret.secretArn });
+    }
     new cdk.CfnOutput(this, 'WhatsAppSecretArn', { value: whatsappSecret.secretArn });
     new cdk.CfnOutput(this, 'TeamsSecretArn', { value: teamsSecret.secretArn });
     new cdk.CfnOutput(this, 'FrontendRuntimeConfig', {
