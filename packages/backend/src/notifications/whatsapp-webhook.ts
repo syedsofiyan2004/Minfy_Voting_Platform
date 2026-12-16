@@ -121,6 +121,26 @@ export function extractWhatsAppStatusEvents(payload: unknown): WhatsAppStatusEve
     .map((item) => item.ev);
 }
 
+/**
+ * Parses the WhatsApp Secrets Manager value. An unpopulated secret (the random placeholder CDK
+ * generates) or malformed JSON yields no webhook secrets, so the webhook fails closed with 403/503
+ * instead of an unhandled 500.
+ */
+export function parseWhatsAppWebhookSecretString(secretString: string | undefined): WhatsAppWebhookSecrets {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(secretString ?? '{}');
+  } catch {
+    return {};
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  const { appSecret, webhookVerifyToken } = parsed as Record<string, unknown>;
+  return {
+    appSecret: typeof appSecret === 'string' && appSecret ? appSecret : undefined,
+    webhookVerifyToken: typeof webhookVerifyToken === 'string' && webhookVerifyToken ? webhookVerifyToken : undefined,
+  };
+}
+
 export class WhatsAppWebhookSecretProvider {
   private readonly secretsClient: SecretsManagerClient;
   private cached?: { value: WhatsAppWebhookSecrets; expiresAt: number };
@@ -148,14 +168,7 @@ export class WhatsAppWebhookSecretProvider {
     const res = await this.secretsClient.send(
       new GetSecretValueCommand({ SecretId: this.config.whatsappSecretArn })
     );
-    const parsed = JSON.parse(res.SecretString ?? '{}') as {
-      appSecret?: string;
-      webhookVerifyToken?: string;
-    };
-    const value: WhatsAppWebhookSecrets = {
-      appSecret: parsed.appSecret,
-      webhookVerifyToken: parsed.webhookVerifyToken,
-    };
+    const value = parseWhatsAppWebhookSecretString(res.SecretString);
     this.cached = { value, expiresAt: Date.now() + 5 * 60_000 };
     return value;
   }

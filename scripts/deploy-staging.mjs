@@ -23,6 +23,9 @@ const args = new Set(process.argv.slice(2));
 const dryRun = args.has('--dry-run') || args.has('--synth-only');
 const skipBuild = args.has('--skip-build');
 const allowDirty = args.has('--allow-dirty');
+// Only after the infrastructure diff has been reviewed (checklist gate G6); the CDK CLI cannot
+// prompt for IAM-broadening approval without a TTY.
+const approveReviewedDiff = args.has('--approve-reviewed-diff');
 
 const stage = process.env.STAGE || 'staging';
 const stackName = process.env.STACK_NAME || 'EventVotingPlatformStagingStack';
@@ -102,6 +105,12 @@ if (dryRun) {
     );
     process.exit(1);
   }
+  if (!approveReviewedDiff && !process.stdin.isTTY) {
+    console.error(
+      '[deploy-staging] ERROR: No interactive terminal, so CDK cannot ask for IAM change approval. Review `npx cdk diff` first, then re-run with --approve-reviewed-diff.'
+    );
+    process.exit(1);
+  }
   if (git.dirty && !allowDirty) {
     console.error(
       '[deploy-staging] ERROR: Tracked files have uncommitted changes. Commit them so the release is traceable to a Git revision, or pass --allow-dirty.'
@@ -141,7 +150,7 @@ const outputsFile = path.join(os.tmpdir(), `eventvote-${stage}-outputs-${Date.no
 try {
   run(
     npxBin,
-    ['cdk', 'deploy', stackName, '--require-approval', 'broadening', '--outputs-file', outputsFile],
+    ['cdk', 'deploy', stackName, '--require-approval', approveReviewedDiff ? 'never' : 'broadening', '--outputs-file', outputsFile],
     { cwd: infraDir, env: deployEnv }
   );
 

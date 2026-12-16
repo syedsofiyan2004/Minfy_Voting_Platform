@@ -20,6 +20,7 @@ import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { Construct } from 'constructs';
 import { resolveEntraFederationConfig } from './entra-config.js';
+import { SPA_ROUTING_FUNCTION_CODE } from './spa-routing.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -153,6 +154,14 @@ export class EventVotingStack extends cdk.Stack {
       }
     );
 
+    // SPA routing so /vote/:pollId, /events/:eventId and /auth/callback load index.html without
+    // masking API or missing-asset status codes.
+    const spaRoutingFunction = new cloudfront.Function(this, 'SpaRoutingFunction', {
+      runtime: cloudfront.FunctionRuntime.JS_2_0,
+      comment: 'Serve index.html for extension-less SPA routes on the static site behavior',
+      code: cloudfront.FunctionCode.fromInline(SPA_ROUTING_FUNCTION_CODE),
+    });
+
     this.distribution = new cloudfront.Distribution(this, 'FrontendDistribution', {
       defaultRootObject: 'index.html',
       minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
@@ -160,22 +169,10 @@ export class EventVotingStack extends cdk.Stack {
         origin: origins.S3BucketOrigin.withOriginAccessControl(frontendBucket),
         viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
         responseHeadersPolicy: securityHeadersPolicy,
+        functionAssociations: [
+          { function: spaRoutingFunction, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
+        ],
       },
-      // SPA fallback so /vote/:pollId, /events/:eventId, and /auth/callback load index.html securely
-      errorResponses: [
-        {
-          httpStatus: 403,
-          responseHttpStatus: 200,
-          responsePagePath: '/index.html',
-          ttl: cdk.Duration.seconds(0),
-        },
-        {
-          httpStatus: 404,
-          responseHttpStatus: 200,
-          responsePagePath: '/index.html',
-          ttl: cdk.Duration.seconds(0),
-        },
-      ],
     });
 
     const resolvedPublicUrl =

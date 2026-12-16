@@ -1,6 +1,6 @@
 # EventVote – Session Handoff
 
-Last updated: Wednesday, Dec 16, 2026 (release-readiness session)
+Last updated: Wednesday, Dec 16, 2026 (Phase 7: AWS staging deployment)
 
 Use this file to brief a new chat session. It covers what was done, the current git state, verified results, what still needs doing, deployment prerequisites, and the rules to follow.
 
@@ -28,8 +28,9 @@ EventVote is an internal event voting platform, built as a TypeScript npm-worksp
 
 | Item | State |
 |---|---|
-| `main` (local and `origin/main`) | `f58b118` – "Add session handoff document for EventVote staging work" (on top of `80e74cf`, the Phase 5 staging commit) |
-| This session's release-readiness work | Committed on branch `release/phase6-release-readiness` and pushed to GitHub. **Not merged into `main`**; waiting for a PR reviewed by the delivery lead |
+| `origin/main` | `9333041` – merge of PR #3 (Phase 6 release readiness). CI green: all 4 jobs |
+| `phase7/staging-deployment` | Local branch based on `9333041`, with `75803e3` (non-interactive deploy flag), `06985a0` (staging defect fixes) and the Phase 7 docs commit. **Not pushed yet**; needs a PR reviewed by the delivery lead. Staging currently runs `06985a0` |
+| `release/phase6-release-readiness` | Merged via PR #3; can be deleted on GitHub |
 | `backup/single-commit-3fdbf87` | Local-only branch, untouched. Pending a decision on whether to delete it |
 | `.env` (repo root) | Git-ignored. Contents were never read or committed. Do not commit it |
 
@@ -37,7 +38,42 @@ EventVote is an internal event voting platform, built as a TypeScript npm-worksp
 
 ## 3. Completed work
 
-### This session (Phase 6: release readiness), on branch `release/phase6-release-readiness`
+### This session (Phase 7: AWS staging deployment), on branch `phase7/staging-deployment`
+
+**Deployment (approved by the user: Cognito-only, no Entra)**
+- Account `996122083346`, region `ap-south-1`, stack `EventVotingPlatformStagingStack`. The account is **shared with other projects**. Approval for EventVote staging still has to be confirmed (`AGENTS.md` is unfilled).
+- Outputs:
+
+  | Output | Value |
+  |---|---|
+  | App | https://d2k41picwjh9h.cloudfront.net |
+  | API | https://7pqwmzmwxi.execute-api.ap-south-1.amazonaws.com |
+  | CloudFront distribution | `E2M187U2BXX7GF` |
+  | User Pool | `ap-south-1_5DIxsl70I` |
+  | Cognito domain | `eventvote-staging-083346` |
+  | `EntraFederation` | `disabled` |
+
+- WhatsApp and Teams secrets were created but **still hold the CDK placeholder** (never populated).
+- Deploy environment: `STAGE=staging`, `STACK_NAME=EventVotingPlatformStagingStack`, `CDK_DEFAULT_ACCOUNT=996122083346`, `CDK_DEFAULT_REGION=ap-south-1`, `COGNITO_DOMAIN_PREFIX=eventvote-staging-083346`, `WHATSAPP_TEMPLATE_NAME=event_poll_invite`, `WHATSAPP_TEMPLATE_LANGUAGE=en`, `TEAMS_APP_INSTALLED=false`.
+- Two deploys:
+  1. Frontend release `20261216T174744Z-75803e39821b`.
+  2. After the fixes: `20261216T180157Z-06985a02bde6` (live).
+
+**Defects found on staging and fixed (no scope expansion)**
+- **STG-01 (High)** `06985a0`:
+  - CloudFront's distribution-wide custom error responses (403/404 mapped to `/index.html` with status 200) also rewrote `/api/*` errors. Every authorization refusal reached clients as `200` HTML.
+  - The backend still enforced every rule. No unauthorized ballot was stored and no data was returned.
+  - Replaced by a viewer-request CloudFront Function (`packages/infra/lib/spa-routing.ts`) on the static site behavior only. It serves `index.html` for extension-less paths.
+  - Side effect: missing `/assets/*` and `releases/*` now return 403 instead of HTML. This resolves the old "optional hardening" item.
+- **STG-02 (Medium)** `06985a0`: the WhatsApp webhook returned `500` because the placeholder secret is not JSON. `parseWhatsAppWebhookSecretString()` now treats it as unconfigured, so the webhook fails closed (`403` verify, `503 WEBHOOK_SECRET_NOT_CONFIGURED` POST).
+- **STG-03 (Low)** `75803e3`:
+  - In a non-interactive shell, CDK's `--require-approval broadening` throws `TtyNotAttached` mid-deploy.
+  - `deploy-staging.mjs` now stops early with guidance.
+  - New `--approve-reviewed-diff` flag: use it only after reviewing `npx cdk diff`.
+
+**Docs:** `docs/STAGING_RELEASE_CHECKLIST.md` now records the actual results of every row, a defect log and the test data left in the table. README documents the new flag.
+
+### Previous session (Phase 6: release readiness), merged via PR #3
 
 **Frontend asset retention and rollback**
 - Bug fixed: `scripts/deploy-staging.mjs` ran `aws s3 sync assets/ --delete`. Each deploy deleted the previous build's hashed chunks, which caused two problems:
@@ -105,7 +141,30 @@ EventVote is an internal event voting platform, built as a TypeScript npm-worksp
 
 ---
 
-## 4. Verification results (this session, on the committed branch content)
+## 4. Verification results
+
+### Phase 7 (staging, 2026-12-16)
+
+| Check | Result |
+|---|---|
+| CI on `main` `9333041` | All 4 jobs passed (dependency security, lint/typecheck/test/build/synth, DynamoDB Local, browser journeys) |
+| Local checks on `06985a0` | Typecheck, lint, build passed; **112 tests** passed (new SPA routing and webhook secret tests) |
+| `cdk diff` | First deploy: 59 new resources, IAM scoped to the stack's own resources. Redeploy: only `SpaRoutingFunction`, a distribution update and Lambda code. No replacements |
+| Health (`/api/health`) | 200, `authMode` `cognito`, `storageBackend` `dynamodb` |
+| Automated staging run (script, temporary Cognito users created and deleted) | **42 of 43** after the fixes (36 of 43 before). The remaining item is the unsigned webhook POST getting `503` by design while the WhatsApp secret is unpopulated |
+| Covered by that run | Security headers; caching; private release snapshots; `401` for missing and forged tokens; Hosted UI sign-in with PKCE for 4 users; `/api/me` roles; `403 HANDLER_ROLE_REQUIRED`; CSV duplicate detection; link-only publish; `NOT_ON_LIST` / `403 NOT_ELIGIBLE`; `403 SELF_VOTE_FORBIDDEN`; 10 concurrent duplicate votes giving exactly one `201` and nine `409`; results and CSV export without voter identities; DynamoDB ballots without identity attributes, minute-rounded; `POLL_CLOSED` |
+| Rollback drill | Passed: list, dry run (23 of 23 assets present), rollback to the previous release (served `index.html` matched its snapshot; entry asset 200), roll forward, prune dry run (0 to prune). Both releases had identical frontend builds |
+| CloudWatch alarms | Both `OK`; **no alarm actions** |
+
+Not verified on staging (blocked by missing prerequisites):
+- Microsoft Entra sign-in and the `oid` / `employeeid` claims (Entra disabled).
+- WhatsApp sends, delivery-status webhook and signature rejection with a real app secret.
+- Teams notifications.
+- UI-level refusal messages in a browser, physical devices, and screen readers.
+
+The verification script lives only in the git-ignored `cdk.out/phase7/staging-check.mjs`. It is not committed. To re-run it, set `APP_URL`, `USER_POOL_ID`, `TABLE_NAME` and `AWS_REGION_NAME`. It needs approval because it creates and deletes Cognito users.
+
+### Phase 6 (local, before merge)
 
 | Check | Result |
 |---|---|
@@ -125,48 +184,53 @@ EventVote is an internal event voting platform, built as a TypeScript npm-worksp
 | Entra synth: valid same-account ARN (CDK app run directly) | Passed. The IdP client secret is a `{{resolve:secretsmanager:...}}` dynamic reference; 2 secrets created; `EntraFederation=enabled`; lifecycle rules present; `WHATSAPP_TEMPLATE_LANGUAGE=en_US` reached the Lambdas |
 | DynamoDB integration suite against a real `amazon/dynamodb-local` container | **9 of 9 passed** (container stopped afterwards) |
 
-Not verified:
-- **GitHub Actions:** the new dependency job, the weekly schedule and Dependabot have not been checked yet. The CI workflow runs on pull requests, so opening the PR triggers it. The weekly schedule and Dependabot only take effect once the change is on `main`.
-- **Release tooling against real AWS:** `frontend:releases`, `frontend:rollback` and `frontend:prune` have only been unit-tested, plus argument validation. They have not run against a real bucket.
-- **Live integrations:** no AWS deployment. Live Entra sign-in, WhatsApp and Teams are still untested.
-
-Observations from this session:
-- The CDK CLI replaced `CDK_DEFAULT_ACCOUNT` with the account of the AWS credentials configured on this machine. That is why the new STS account guard exists. Before any real deploy, confirm the active credentials point at the intended staging account.
-- One read-only `cloudformation describe-stacks` call reached that account while smoke-testing the release CLI. It reported that `EventVotingPlatformStagingStack` does not exist. Nothing was created or changed. The CLI now validates arguments before any AWS call.
+The Phase 6 gaps (GitHub Actions, release tooling against real AWS) were closed in Phase 7.
 
 ---
 
 ## 5. Outstanding tasks
 
 ### Next steps
-1. **Open and merge the PR** for `release/phase6-release-readiness` into `main` (https://github.com/syedsofiyan2004/Minfy_Voting_Platform/compare/main...release/phase6-release-readiness), reviewed by the delivery lead. Confirm all four CI jobs pass on the PR, including `Dependency Security & Licence Policy`.
+1. **Push `phase7/staging-deployment` and open a PR** into `main`, reviewed by the delivery lead. Confirm all four CI jobs pass. Staging already runs `06985a0`.
+2. **Confirm account approval:** confirm that shared account `996122083346` is approved for EventVote staging, and fill in `AGENTS.md`. If it is not approved, destroy the stack (needs approval) and redeploy to a dedicated account.
+3. **Dependabot:**
+   - Do **not** merge the 4 major-bump PRs that fail CI: eslint 10, @eslint/js 10, eslint-plugin-react-hooks 7, @vitejs/plugin-react 6.
+   - Some npm update jobs failed. Someone with repo write access should check https://github.com/syedsofiyan2004/Minfy_Voting_Platform/network/updates/1795611525.
 
 ### Must do before staging go-live
-Follow `docs/STAGING_RELEASE_CHECKLIST.md` end to end.
+Follow `docs/STAGING_RELEASE_CHECKLIST.md`. Rows still marked OPEN or BLOCKED there are the source of truth.
 
-2. Complete the one-time prerequisites (section 6 below).
-3. Run the first staging deploy (`npm run deploy:staging`) and record the outputs and the frontend release ID.
-4. **Live Entra sign-in:** confirm the `email`, `oid` and `employeeid` claims map correctly (`GET /api/me`), and that a non-handler is refused on `/events`.
-5. **WhatsApp live test:** populate the secret, register the webhook, send to opted-in numbers, check status updates, and confirm unsigned webhooks are rejected.
-6. **Teams live test:** admin consent, app installation, activity notification, and skip behaviour for employees without consent.
-7. **Rollback drill on staging:** deploy twice, roll back with `frontend:rollback`, then roll forward (checklist section 6).
-8. **CloudWatch alarms:** subscribe an SNS topic or on-call channel to `ApiLambdaErrorsAlarm` and `NotificationDlqDepthAlarm`. They currently have no alarm actions.
-9. **UAT:** run the 37 cases and get sign-off from the delivery lead, the client product owner, IT Security and the client security contact.
+4. **Entra:**
+   - Register the redirect URI `https://eventvote-staging-083346.auth.ap-south-1.amazoncognito.com/oauth2/idpresponse`.
+   - Configure the claims, store the client secret, export the three Entra values and redeploy (`EntraFederation` must become `enabled`).
+   - Then verify the `email` / `oid` / `employeeid` mapping via `GET /api/me`.
+5. **WhatsApp live test:**
+   - Populate the secret (D5) and register the webhook (D6).
+   - Send to opted-in numbers and check status updates.
+   - Re-test that an unsigned POST now returns `401 INVALID_WEBHOOK_SIGNATURE`.
+6. **Teams live test:**
+   - Admin consent, app installation, then redeploy with `TEAMS_APP_INSTALLED=true` and `TEAMS_APP_ID`.
+   - Check the activity notification, and that employees without consent are skipped.
+7. **CloudWatch alarms:** subscribe an SNS topic or on-call channel. Both alarms currently have no actions.
+8. **Deployer identity:** the deploy used an IAM user's long-lived keys, and the CDK bootstrap roles (`cdk-hnb659fds-*-role`) are not assumable by it. Move to a role or SSO session and fix the bootstrap role trust.
+9. **Node 22 LTS on the deploy machine.** Node 26 on Windows intermittently crashes `vite build` with a libuv `UV_HANDLE_CLOSING` assertion; a re-run works.
+10. **UAT:** run the remaining cases with real corporate accounts and devices, then get sign-off from the delivery lead, the client product owner, IT Security and the client security contact.
+11. **Staging test data:** synthetic, anonymous, closed polls remain (`evt_0485bd87-071` / `poll_89742d16-103`, `evt_514cbae2-8a8` / `poll_7da3cf2f-449`). Leave them or delete them before UAT (deleting needs approval).
 
 ### Should do
-10. **Governance:** enable branch protection on `main`, add CODEOWNERS for `.cursor/**`, `AGENTS.md` and `.cursorignore` (owner `@minfy/security`), and fill in `AGENTS.md` for this client.
-11. **Secrets:** turn on GitHub secret scanning and push protection; add a pre-commit secret scanner such as gitleaks; record the Entra client secret expiry date and a rotation plan.
-12. **Licence policy:** have IT Security approve the three reviewed exceptions in `scripts/dependency-policy.json`.
-13. **Branch cleanup:** decide whether to delete `backup/single-commit-3fdbf87`.
-14. **Optional hardening:**
+12. **Governance:** enable branch protection on `main`, add CODEOWNERS for `.cursor/**`, `AGENTS.md` and `.cursorignore` (owner `@minfy/security`), and fill in `AGENTS.md` for this client.
+13. **Secrets:** turn on GitHub secret scanning and push protection; add a pre-commit secret scanner such as gitleaks; record the Entra client secret expiry date and a rotation plan.
+14. **Licence policy:** have IT Security approve the three reviewed exceptions in `scripts/dependency-policy.json`.
+15. **Branch cleanup:** decide whether to delete `backup/single-commit-3fdbf87` and the merged `release/phase6-release-readiness`.
+16. **Optional hardening:**
     - Pin GitHub Actions to commit SHAs (Dependabot will keep them updated).
     - Consider `actions/dependency-review-action` on PRs. It needs GitHub Advanced Security on private repos.
-    - Add a CloudFront Function so `/assets/*` misses return 404 rather than the SPA fallback.
+    - Custom domain and ACM certificate. Without a custom certificate, CDK warns that `minimumProtocolVersion` has no effect on the default CloudFront certificate.
 
 ### Nice to have
-15. Manual accessibility pass (NVDA, VoiceOver, keyboard only, 200% zoom, measured contrast).
-16. Physical iOS Safari and Android Chrome testing.
-17. Design review against `ui-references/`.
+17. Manual accessibility pass (NVDA, VoiceOver, keyboard only, 200% zoom, measured contrast).
+18. Physical iOS Safari and Android Chrome testing.
+19. Design review against `ui-references/`.
 
 ---
 
@@ -207,6 +271,8 @@ These come from the Minfy Team Rules and the workspace rules:
 - **Do not copy code or data between client repos.**
 - **Do not weaken security controls**, including tests, lint rules, `.cursorignore`, branch protection or `scripts/dependency-policy.json`. New licence exceptions need IT Security review.
 - **Do not force-push.**
+- **Shared AWS account:** `996122083346` hosts other projects. Touch only `EventVotingPlatformStagingStack` resources, and never use or read other projects' secrets.
+- **Do not add CloudFront custom error responses.** They apply to `/api/*` as well and hide authorization failures (STG-01). SPA routing belongs in `spa-routing.ts`.
 - Keep PowerShell commands PowerShell-compatible. Use `;` instead of `&&`, and avoid `head`/`tail`.
 - Long-running commands (build, test, CDK synth, `test:e2e`) can exceed the 30 s foreground timeout. Run them in the background and poll.
 - With local AWS credentials present, `npx cdk synth` uses the credentials' account. To synthesize with a fixed test account, run the CDK app directly: `npx tsx bin/app.ts` in `packages/infra` with `CDK_OUTDIR=cdk.out/<name>`.
@@ -232,6 +298,7 @@ npm run teams:validate
 npm run cdk:synth
 npm run deploy:staging:dry-run
 npm run deploy:staging                 # real deploy, needs approval
+node scripts/deploy-staging.mjs --approve-reviewed-diff   # non-interactive shell, only after reviewing `npx cdk diff`
 
 # Frontend releases (real AWS, need approval)
 npm run frontend:releases
