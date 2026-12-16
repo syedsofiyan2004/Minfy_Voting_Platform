@@ -90,6 +90,8 @@ The dev backend is in-memory, so the run changes the seed data. Restart `npm run
 
 ```bash
 npm audit
+npm audit signatures
+npm run deps:check      # lockfile registry/integrity + licence policy (scripts/dependency-policy.json)
 npm run build
 npm run typecheck
 npm run lint
@@ -268,10 +270,18 @@ npm run deploy:staging           # deploys CDK stack, uploads S3 assets + /confi
 
 ### 4. Rollback procedures
 
-- **Frontend rollback (fast, zero-downtime)**: `FrontendBucket` has S3 versioning enabled. Restore the previous object versions of `index.html` and `config.json` in S3 (hashed `/assets/*` files from prior builds remain versioned) and run `aws cloudfront create-invalidation --distribution-id <CloudFrontDistributionId> --paths /index.html /config.json`.
+- **Frontend rollback (fast, zero-downtime)**: every `npm run deploy:staging` keeps previous hashed `/assets/*` files (no `--delete`) and snapshots `index.html`, `config.json` and an asset manifest under `releases/<releaseId>/` (private: CloudFront is denied read access). Run `npm run frontend:releases` to list releases, then `npm run frontend:rollback -- --release <releaseId> [--with-config] [--dry-run]`. The rollback verifies that every asset of the target release still exists, restores `index.html` (and optionally `config.json`), updates `releases/current.json` and invalidates CloudFront.
+- **Frontend asset retention**: `npm run frontend:prune` (dry run by default; add `-- --apply`) removes release snapshots older than the newest 10 (`--keep <n>`) and assets that no retained or live release references. The live release is always kept. Deleted objects stay recoverable as S3 noncurrent versions for 90 days (bucket lifecycle rule; the newest 5 noncurrent versions of each object are always kept).
 - **Backend / Infrastructure rollback**: Check out the last known good Git commit and re-run `npm run deploy:staging` (CloudFormation automatically rolls back failed stack updates; stateful resources — DynamoDB, S3, Cognito User Pool, Secrets Manager, CloudWatch Logs — have `RemovalPolicy.RETAIN` to prevent accidental data loss).
 - **Messaging kill-switch**: To immediately halt outbound Teams notifications without rolling back the app, redeploy with `TEAMS_APP_INSTALLED=false`; for WhatsApp, rotate or clear the token in `WhatsAppSecretArn` (cache expires within 5 minutes, or immediately on `401`/`403`).
 - **Database recovery**: `EventVotingTable` has DynamoDB Point-in-Time Recovery (PITR) enabled for restoring to a prior timestamp into a new table if needed.
+
+## Phase 6: Release readiness (completed)
+
+- **Frontend asset retention and rollback**: deployments no longer delete previous hashed assets (which broke open sessions loading lazy route chunks and made S3-version rollbacks point at missing files). Each deployment records an immutable release snapshot and a live-release pointer; `scripts/frontend-release.mjs` lists, rolls back (with an asset-presence check) and prunes releases. The frontend bucket gained lifecycle rules (noncurrent versions expire after 90 days, incomplete multipart uploads after 7 days) and a bucket-policy deny that keeps `releases/*` out of CloudFront. Real deployments refuse to run from an uncommitted working tree (`--allow-dirty` to override) or when the active AWS credentials (`aws sts get-caller-identity`) belong to a different account than `CDK_DEFAULT_ACCOUNT` (the CDK CLI always deploys to the credentials' account).
+- **Entra secret validation at the CDK level**: `resolveEntraFederationConfig` (`packages/infra/lib/entra-config.ts`) requires `entraTenantId`, `entraClientId` and `entraOidcSecretArn` together, checks both IDs are GUIDs, and requires a complete Secrets Manager ARN in the stack's own account and region. The stack no longer generates a placeholder Entra secret, and outputs `EntraFederation: enabled|disabled`. `WHATSAPP_TEMPLATE_LANGUAGE` is now passed through to the Lambdas (it was hard-coded to `en`) and validated.
+- **Dependency security in CI**: new `Dependency Security & Licence Policy` job runs `npm audit --omit=dev --audit-level=low`, `npm audit --audit-level=high`, `npm audit signatures` and `npm run deps:check` on every push, PR and weekly schedule. `.github/dependabot.yml` opens grouped weekly npm and GitHub Actions update PRs.
+- **Staging deployment and UAT checklist**: [`docs/STAGING_RELEASE_CHECKLIST.md`](docs/STAGING_RELEASE_CHECKLIST.md) covers release gates, prerequisites, deployment, smoke tests, 37 UAT cases, the rollback drill and sign-off.
 
 ### Remaining tasks
 

@@ -1,7 +1,11 @@
 import * as cdk from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { describe, expect, it } from 'vitest';
-import { EventVotingStack } from './event-voting-stack.js';
+import { EventVotingStack, type EventVotingStackProps } from './event-voting-stack.js';
+
+const ENTRA_SECRET_ARN =
+  'arn:aws:secretsmanager:ap-south-1:123456789012:secret:eventvote/staging/entra-oidc-AbCdEf';
+const TEST_ENV = { account: '123456789012', region: 'ap-south-1' };
 
 describe('EventVotingStack CDK synthesis', () => {
   it('synthesizes secure AWS architecture with bundled Lambdas, Cognito domain + Entra OIDC, DynamoDB PITR, private S3/CloudFront + /api/* routing, WhatsApp webhook routes, SQS+DLQ, EventBridge Scheduler, and CloudWatch alarms', () => {
@@ -10,6 +14,7 @@ describe('EventVotingStack CDK synthesis', () => {
       env: { account: '123456789012', region: 'ap-south-1' },
       entraTenantId: '11111111-1111-1111-1111-111111111111',
       entraClientId: '22222222-2222-2222-2222-222222222222',
+      entraOidcSecretArn: ENTRA_SECRET_ARN,
       cognitoDomainPrefix: 'eventvote-test-auth',
       teamsAppId: '33333333-3333-3333-3333-333333333333',
     });
@@ -29,6 +34,34 @@ describe('EventVotingStack CDK synthesis', () => {
         BlockPublicPolicy: true,
         IgnorePublicAcls: true,
         RestrictPublicBuckets: true,
+      },
+    });
+
+    // Frontend bucket keeps previous releases recoverable: versioned, noncurrent versions expire after 90 days
+    template.hasResourceProperties('AWS::S3::Bucket', {
+      VersioningConfiguration: { Status: 'Enabled' },
+      LifecycleConfiguration: {
+        Rules: Match.arrayWith([
+          Match.objectLike({
+            Id: 'ExpireNoncurrentFrontendVersions',
+            Status: 'Enabled',
+            NoncurrentVersionExpiration: { NoncurrentDays: 90, NewerNoncurrentVersions: 5 },
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 },
+          }),
+          Match.objectLike({ Id: 'RemoveExpiredDeleteMarkers', ExpiredObjectDeleteMarker: true }),
+        ]),
+      },
+    });
+    template.hasResourceProperties('AWS::S3::BucketPolicy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Sid: 'DenyCloudFrontReadOfReleaseSnapshots',
+            Effect: 'Deny',
+            Action: 's3:GetObject',
+            Principal: { Service: 'cloudfront.amazonaws.com' },
+          }),
+        ]),
       },
     });
 
@@ -77,8 +110,17 @@ describe('EventVotingStack CDK synthesis', () => {
     // EventBridge Scheduler Group
     template.resourceCountIs('AWS::Scheduler::ScheduleGroup', 1);
 
-    // Secrets Manager secrets (Entra, WhatsApp, Teams)
-    template.resourceCountIs('AWS::SecretsManager::Secret', 3);
+    // Only WhatsApp + Teams secrets are created; the Entra secret is imported by ARN, never generated
+    template.resourceCountIs('AWS::SecretsManager::Secret', 2);
+    template.hasResourceProperties('AWS::Cognito::UserPoolIdentityProvider', {
+      ProviderDetails: Match.objectLike({
+        client_id: '22222222-2222-2222-2222-222222222222',
+        client_secret: Match.stringLikeRegexp(
+          `^\\{\\{resolve:secretsmanager:${ENTRA_SECRET_ARN}:SecretString:::\\}\\}$`
+        ),
+        oidc_issuer: 'https://login.microsoftonline.com/11111111-1111-1111-1111-111111111111/v2.0',
+      }),
+    });
 
     // CloudWatch alarms
     template.resourceCountIs('AWS::CloudWatch::Alarm', 2);
@@ -106,7 +148,8 @@ describe('EventVotingStack CDK synthesis', () => {
     template.hasOutput('CognitoCallbackUrl', {});
     template.hasOutput('FrontendRuntimeConfig', {});
     template.hasOutput('WhatsAppWebhookUrl', {});
-    template.hasOutput('EntraOidcSecretArn', {});
+    template.hasOutput('EntraOidcSecretArn', { Value: ENTRA_SECRET_ARN });
+    template.hasOutput('EntraFederation', { Value: 'enabled' });
     template.hasOutput('WhatsAppSecretArn', {});
     template.hasOutput('TeamsSecretArn', {});
 
@@ -128,28 +171,63 @@ describe('EventVotingStack CDK synthesis', () => {
     });
   });
 
-  it('imports pre-provisioned Entra OIDC secret ARN without creating a placeholder secret and rejects partial Entra config', () => {
+  it('synthesizes without Entra federation using Cognito-only sign-in and no placeholder Entra secret', () => {
     const app = new cdk.App();
-    const stack = new EventVotingStack(app, 'TestPreProvisionedEntraStack', {
+    const stack = new EventVotingStack(app, 'TestNoEntraStack', {
       stage: 'staging',
-      env: { account: '123456789012', region: 'ap-south-1' },
-      entraTenantId: '11111111-1111-1111-1111-111111111111',
-      entraClientId: '22222222-2222-2222-2222-222222222222',
-      entraOidcSecretArn:
-        'arn:aws:secretsmanager:ap-south-1:123456789012:secret:eventvote/staging/entra-oidc-AbCdEf',
+      env: TEST_ENV,
       cognitoDomainPrefix: 'eventvote-staging-auth',
+      whatsappTemplateLanguage: 'en_US',
     });
 
     const template = Template.fromStack(stack);
-    // Only WhatsApp + Teams secrets are created by the stack when Entra secret is imported
+    template.resourceCountIs('AWS::Cognito::UserPoolIdentityProvider', 0);
     template.resourceCountIs('AWS::SecretsManager::Secret', 2);
+    template.hasOutput('EntraFederation', { Value: 'disabled' });
+    expect(Object.keys(template.findOutputs('EntraOidcSecretArn'))).toHaveLength(0);
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Environment: {
+        Variables: Match.objectLike({ WHATSAPP_TEMPLATE_LANGUAGE: 'en_US', TEAMS_TENANT_ID: '' }),
+      },
+    });
+  });
 
-    expect(
-      () =>
-        new EventVotingStack(app, 'TestHalfEntraStack', {
-          env: { account: '123456789012', region: 'ap-south-1' },
-          entraTenantId: '11111111-1111-1111-1111-111111111111',
-        })
-    ).toThrow(/Both entraTenantId and entraClientId/);
+  describe('Entra OIDC secret validation (fail closed at synth time)', () => {
+    const validEntra: EventVotingStackProps = {
+      env: TEST_ENV,
+      entraTenantId: '11111111-1111-1111-1111-111111111111',
+      entraClientId: '22222222-2222-2222-2222-222222222222',
+      entraOidcSecretArn: ENTRA_SECRET_ARN,
+    };
+    let counter = 0;
+    const synth = (overrides: Partial<EventVotingStackProps>) =>
+      new EventVotingStack(new cdk.App(), `TestEntraValidation${counter++}`, {
+        ...validEntra,
+        ...overrides,
+      });
+
+    it('accepts a complete, same-account, same-region secret ARN', () => {
+      expect(() => synth({})).not.toThrow();
+    });
+
+    it.each([
+      ['tenant ID only', { entraClientId: undefined, entraOidcSecretArn: undefined }, /Missing: entraClientId.*entraOidcSecretArn/],
+      ['client ID only', { entraTenantId: undefined, entraOidcSecretArn: undefined }, /Missing: entraTenantId.*entraOidcSecretArn/],
+      ['tenant and client without a secret ARN', { entraOidcSecretArn: undefined }, /Missing: entraOidcSecretArn/],
+      ['a secret ARN without tenant and client', { entraTenantId: undefined, entraClientId: undefined }, /Missing: entraTenantId.*entraClientId/],
+      ['a non-GUID tenant ID', { entraTenantId: 'contoso.onmicrosoft.com' }, /entraTenantId must be the Microsoft Entra directory \(tenant\) ID GUID/],
+      ['a non-GUID client ID', { entraClientId: 'eventvote-app' }, /entraClientId must be/],
+      ['a secret name instead of an ARN', { entraOidcSecretArn: 'eventvote/staging/entra-oidc' }, /complete AWS Secrets Manager secret ARN/],
+      ['a partial ARN without the 6-character suffix', { entraOidcSecretArn: 'arn:aws:secretsmanager:ap-south-1:123456789012:secret:eventvote/staging/entra-oidc' }, /complete AWS Secrets Manager secret ARN/],
+      ['a placeholder ARN', { entraOidcSecretArn: '<AWS_SECRETS_MANAGER_ENTRA_OIDC_SECRET_ARN>' }, /complete AWS Secrets Manager secret ARN/],
+      ['a secret in another region', { entraOidcSecretArn: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:eventvote/entra-oidc-AbCdEf' }, /region us-east-1 but the stack deploys to ap-south-1/],
+      ['a secret in another account', { entraOidcSecretArn: 'arn:aws:secretsmanager:ap-south-1:999999999999:secret:eventvote/entra-oidc-AbCdEf' }, /account 999999999999 but the stack deploys to account 123456789012/],
+    ])('rejects %s', (_label, overrides, expected) => {
+      expect(() => synth(overrides as Partial<EventVotingStackProps>)).toThrow(expected);
+    });
+
+    it('rejects an invalid WhatsApp template language code', () => {
+      expect(() => synth({ whatsappTemplateLanguage: 'English' })).toThrow(/not a valid WhatsApp template language code/);
+    });
   });
 });

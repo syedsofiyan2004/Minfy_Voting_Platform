@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Weekly dependency audit so newly disclosed advisories fail fast between pushes
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,8 +17,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  dependency-security:
+    name: Dependency Security & Licence Policy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Audit runtime dependencies (fail on any advisory)
+        run: npm audit --omit=dev --audit-level=low
+
+      - name: Audit full dependency tree (fail on high or critical)
+        run: npm audit --audit-level=high
+
+      - name: Verify npm registry signatures and provenance attestations
+        run: npm audit signatures
+
+      - name: Enforce lockfile integrity, approved registry and licence policy
+        run: npm run deps:check
+
   verify:
     name: Lint, Typecheck, Test, Build & CDK Synth
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -54,6 +87,7 @@ jobs:
 
   dynamodb-local:
     name: DynamoDB Local Integration Tests
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     services:
       dynamodb-local:
@@ -88,6 +122,7 @@ jobs:
 
   browser-journeys:
     name: Browser Journey & Accessibility Checks
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

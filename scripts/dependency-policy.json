@@ -1,0 +1,37 @@
+{
+  "$comment": "Dependency supply-chain and licence policy enforced by scripts/check-dependencies.mjs (npm run deps:check). Changes require IT Security review.",
+  "allowedRegistries": ["https://registry.npmjs.org/"],
+  "allowedLicenses": [
+    "MIT",
+    "MIT-0",
+    "ISC",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "BlueOak-1.0.0",
+    "CC0-1.0",
+    "Unlicense"
+  ],
+  "reviewedExceptions": [
+    {
+      "package": "lightningcss",
+      "matchPrefix": true,
+      "license": "MPL-2.0",
+      "devOnly": true,
+      "reason": "Build-time CSS compiler used by Tailwind CSS v4 and Vite (including platform-specific optional binaries). Not shipped in the browser bundle or Lambda artifacts; unmodified, so MPL-2.0 file-level copyleft is not triggered."
+    },
+    {
+      "package": "caniuse-lite",
+      "license": "CC-BY-4.0",
+      "devOnly": true,
+      "reason": "Browser-support dataset read by Browserslist at build time. Not shipped."
+    },
+    {
+      "package": "argparse",
+      "license": "Python-2.0",
+      "devOnly": true,
+      "reason": "Permissive PSF licence; transitive dependency of js-yaml used only by ESLint tooling."
+    }
+  ]
+}

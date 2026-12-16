@@ -21,7 +21,11 @@
     "test:e2e": "node scripts/capture-screenshots.mjs --no-screenshots --with-servers",
     "teams:package": "node scripts/package-teams-app.mjs",
     "deploy:staging:dry-run": "node scripts/deploy-staging.mjs --dry-run",
-    "deploy:staging": "node scripts/deploy-staging.mjs"
+    "deploy:staging": "node scripts/deploy-staging.mjs",
+    "frontend:releases": "node scripts/frontend-release.mjs list",
+    "frontend:rollback": "node scripts/frontend-release.mjs rollback",
+    "frontend:prune": "node scripts/frontend-release.mjs prune",
+    "deps:check": "node scripts/check-dependencies.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^9.18.0",
