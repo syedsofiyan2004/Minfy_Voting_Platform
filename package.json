@@ -17,6 +17,7 @@
     "test:watch": "vitest",
     "cdk:synth": "npm run synth -w @eventvote/infra",
     "teams:validate": "node scripts/package-teams-app.mjs --validate-template",
+    "screenshots": "node scripts/capture-screenshots.mjs",
     "teams:package": "node scripts/package-teams-app.mjs",
     "deploy:staging:dry-run": "node scripts/deploy-staging.mjs --dry-run",
     "deploy:staging": "node scripts/deploy-staging.mjs"
@@ -27,6 +28,7 @@
     "eslint": "^9.18.0",
     "eslint-plugin-react-hooks": "^5.1.0",
     "globals": "^15.14.0",
+    "playwright-core": "^1.66.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
     "typescript-eslint": "^8.20.0",

@@ -1,27 +1,42 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useParams, useSearchParams } from 'react-router-dom';
 import type { PollResultsReport } from '@eventvote/shared';
-import { ArrowLeft, Bell, Copy, Download, ExternalLink, Lock, MessageSquare } from 'lucide-react';
+import { Copy, ExternalLink, Lock, Search } from 'lucide-react';
 import { api, ApiClientError } from '@/lib/api';
-import { formatDateTime } from '@/lib/utils';
+import { formatDateTime, formatRelativeTime } from '@/lib/utils';
+import { useDocumentTitle } from '@/lib/hooks';
 import { AppShell } from '@/components/layout/AppShell';
+import { Alert } from '@/components/ui/alert';
+import { Badge, StatusBadge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Badge, StatusBadge } from '@/components/ui/badge';
-import { ReminderDialog } from '@/components/polls/ReminderDialog';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
+import { Input } from '@/components/ui/input';
+import { BackLink, Breadcrumbs, PageHeader } from '@/components/ui/page-header';
+import { LoadingRegion, Skeleton } from '@/components/ui/skeleton';
+import { useToast } from '@/components/ui/toast';
+import { reachableCounts, ReminderDialog } from '@/components/polls/ReminderDialog';
+import { ResultsSummary, usePollCsvExport } from '@/components/polls/ResultsSummary';
+
+const PENDING_PREVIEW = 8;
 
 export function PollResultsPage() {
   const { eventId = '', pollId = '' } = useParams();
   const [searchParams] = useSearchParams();
+  const toast = useToast();
   const [report, setReport] = useState<PollResultsReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
   const [remindOpen, setRemindOpen] = useState(() => searchParams.get('remind') === '1');
+  const [confirmClose, setConfirmClose] = useState(false);
+  const [pendingSearch, setPendingSearch] = useState('');
+  const [showAllPending, setShowAllPending] = useState(false);
+  const exporter = usePollCsvExport(eventId, pollId);
+
+  useDocumentTitle(report ? `Results · ${report.pollTitle}` : 'Poll results');
 
   const loadReport = useCallback(async () => {
     if (!eventId || !pollId) return;
-    setLoading(true);
     setError(null);
     try {
       const { report: next } = await api.getPollResults(eventId, pollId);
@@ -34,271 +49,202 @@ export function PollResultsPage() {
   }, [eventId, pollId]);
 
   useEffect(() => {
+    setLoading(true);
     void loadReport();
   }, [loadReport]);
 
   const voteLink = `${window.location.origin}/vote/${pollId}`;
 
   const handleCopyLink = async () => {
-    await navigator.clipboard?.writeText(voteLink).catch(() => undefined);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
-
-  const handleExportCsv = async () => {
-    const csv = await api.downloadPollResultsCsv(eventId, pollId);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${pollId}-results.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      await navigator.clipboard.writeText(voteLink);
+      toast({ title: 'Voting link copied' });
+    } catch {
+      toast({ title: 'Could not copy automatically', description: voteLink, variant: 'error' });
+    }
   };
 
   const handleClosePoll = async () => {
     await api.closePoll(eventId, pollId);
-    void loadReport();
+    toast({ title: 'Poll closed', description: 'Employees can no longer vote.' });
+    await loadReport();
   };
+
+  const pendingVoters = useMemo(() => report?.pendingVoters ?? [], [report?.pendingVoters]);
+  const filteredPending = useMemo(() => {
+    const q = pendingSearch.trim().toLowerCase();
+    if (!q) return pendingVoters;
+    return pendingVoters.filter(
+      (v) =>
+        v.employeeName.toLowerCase().includes(q) ||
+        (v.corporateEmail ?? '').toLowerCase().includes(q) ||
+        (v.employeeId ?? '').toLowerCase().includes(q)
+    );
+  }, [pendingVoters, pendingSearch]);
+  const visiblePending =
+    showAllPending || pendingSearch ? filteredPending : filteredPending.slice(0, PENDING_PREVIEW);
+
+  const channelRows = report
+    ? ([
+        ['WhatsApp', report.deliverySummary.byChannel.whatsapp],
+        ['Microsoft Teams', report.deliverySummary.byChannel.teams],
+      ] as const)
+    : [];
 
   return (
     <AppShell>
       {loading ? (
-        <div className="py-16 text-center text-sm text-slate-500">Loading poll results...</div>
+        <LoadingRegion label="Loading poll results" className="space-y-6">
+          <Skeleton className="h-4 w-64" />
+          <Skeleton className="h-8 w-48" />
+          <Skeleton className="h-80 w-full" />
+        </LoadingRegion>
       ) : error || !report ? (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 p-6 text-sm text-rose-700">
-          {error ?? 'Results not available.'}
+        <div className="space-y-4">
+          <BackLink to={`/events/${eventId}?tab=polls`}>Back to event</BackLink>
+          <Alert
+            variant="error"
+            title="Results could not be loaded"
+            action={
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setLoading(true);
+                  void loadReport();
+                }}
+              >
+                Try again
+              </Button>
+            }
+          >
+            {error ?? 'Results not available.'}
+          </Alert>
         </div>
       ) : (
         <div className="max-w-3xl space-y-6">
-          {/* Header matching Reference Image 2 middle panel */}
-          <div className="space-y-2">
-            <Link
-              to={`/events/${eventId}?tab=polls`}
-              className="inline-flex items-center gap-1.5 text-sm text-slate-500 hover:text-slate-900"
-            >
-              <ArrowLeft className="h-4 w-4" />
-              <span>{report.eventTitle}</span>
-            </Link>
-
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <h1 className="text-2xl font-bold tracking-tight text-slate-900">Poll results</h1>
-                <StatusBadge status={report.pollStatus} />
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <Button variant="outline" size="sm" onClick={() => void handleCopyLink()}>
-                  <Copy className="h-3.5 w-3.5" />
-                  {copied ? 'Copied link' : 'Copy vote link'}
-                </Button>
-                <Button variant="outline" size="sm" asChild>
-                  <a href={`/vote/${pollId}`} target="_blank" rel="noreferrer">
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    Voting page
-                  </a>
-                </Button>
-                {report.pollStatus === 'active' && (
-                  <Button variant="outline" size="sm" onClick={() => void handleClosePoll()}>
-                    <Lock className="h-3.5 w-3.5" />
-                    Close poll
+          <div className="space-y-3">
+            <Breadcrumbs
+              items={[
+                { label: 'Events', to: '/events' },
+                { label: report.eventTitle, to: `/events/${eventId}?tab=polls` },
+                { label: 'Poll results' },
+              ]}
+            />
+            <PageHeader
+              title={
+                <span className="flex flex-wrap items-center gap-3">
+                  Poll results
+                  <StatusBadge status={report.pollStatus} />
+                </span>
+              }
+              description={
+                <>
+                  {report.pollTitle} ·{' '}
+                  {report.pollStatus === 'active' ? 'closes' : 'closed'} {formatDateTime(report.deadline)}
+                  {report.pollStatus === 'active' && (
+                    <span className="text-slate-600"> ({formatRelativeTime(report.deadline)})</span>
+                  )}
+                </>
+              }
+              actions={
+                <>
+                  <Button variant="outline" size="sm" onClick={() => void handleCopyLink()}>
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                    Copy vote link
                   </Button>
-                )}
-              </div>
-            </div>
+                  <Button variant="outline" size="sm" asChild>
+                    <a href={`/vote/${pollId}`} target="_blank" rel="noreferrer noopener">
+                      <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                      Voting page
+                      <span className="sr-only"> (opens in a new tab)</span>
+                    </a>
+                  </Button>
+                  {report.pollStatus === 'active' && (
+                    <Button variant="outline" size="sm" onClick={() => setConfirmClose(true)}>
+                      <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                      Close poll
+                    </Button>
+                  )}
+                </>
+              }
+            />
           </div>
 
-          {/* Main Results Card matching Reference Image 2 */}
           <Card>
-            <CardContent className="p-6 space-y-6">
-              <div>
-                <h2 className="text-lg font-semibold text-slate-900">
-                  {report.questions.length === 1 ? report.questions[0]!.prompt : report.pollTitle}
-                </h2>
-                <p className="text-xs text-slate-500 mt-1">
-                  Deadline: {formatDateTime(report.deadline)} · Aggregate results only (individual choices
-                  are hidden).
-                </p>
-              </div>
-
-              {/* 4-column KPI Strip */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 sm:gap-0 sm:divide-x divide-slate-200 py-1">
-                <div className="sm:pr-5">
-                  <div className="text-2xl sm:text-3xl font-bold tabular-nums text-slate-900">
-                    {report.eligibleCount}
-                  </div>
-                  <div className="text-xs text-slate-500 mt-0.5">Eligible voters</div>
-                </div>
-                <div className="sm:px-5">
-                  <div className="text-2xl sm:text-3xl font-bold tabular-nums text-slate-900">
-                    {report.ballotCount}
-                  </div>
-                  <div className="text-xs text-slate-500 mt-0.5">Ballots</div>
-                </div>
-                <div className="sm:px-5">
-                  <div className="text-2xl sm:text-3xl font-bold tabular-nums text-slate-900">
-                    {report.turnoutPercent.toFixed(1)}%
-                  </div>
-                  <div className="text-xs text-slate-500 mt-0.5">Turnout</div>
-                </div>
-                <div className="sm:pl-5">
-                  <div className="text-2xl sm:text-3xl font-bold tabular-nums text-slate-900">
-                    {report.pendingCount}
-                  </div>
-                  <div className="text-xs text-slate-500 mt-0.5">Pending</div>
-                </div>
-              </div>
-
-              {/* Turnout Progress Bar */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-sm">
-                  <span className="font-semibold text-slate-800">Turnout</span>
-                  <span className="text-slate-500 tabular-nums">
-                    {report.ballotCount} of {report.eligibleCount} ({report.turnoutPercent.toFixed(1)}%)
-                  </span>
-                </div>
-                <div className="h-3 w-full rounded-full bg-slate-100 overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-[#1D6CF2] transition-all"
-                    style={{ width: `${Math.min(100, report.turnoutPercent)}%` }}
-                  />
-                </div>
-              </div>
-
-              {/* Question option bars */}
-              <div className="space-y-6 pt-2 border-t border-slate-100">
-                {report.questions.map((question) => {
-                  const maxVotes = Math.max(1, ...question.options.map((o) => o.count));
-                  return (
-                    <div key={question.questionId} className="space-y-3.5">
-                      <h3 className="text-base font-semibold text-slate-900">
-                        {report.questions.length > 1
-                          ? `${question.prompt} (${question.totalResponses} ballots)`
-                          : `Results (${report.ballotCount} ballots)`}
-                      </h3>
-
-                      <div className="space-y-3">
-                        {question.options.map((opt) => (
-                          <div
-                            key={opt.optionId}
-                            className="grid grid-cols-[130px_1fr_42px] sm:grid-cols-[170px_1fr_48px] items-center gap-3 text-sm"
-                          >
-                            <span className="truncate text-slate-700 font-medium">{opt.label}</span>
-                            <div className="h-4 rounded-md bg-slate-100 overflow-hidden">
-                              <div
-                                className="h-full rounded-md bg-[#1D6CF2] transition-all"
-                                style={{
-                                  width: `${opt.count > 0 ? Math.max(4, (opt.count / maxVotes) * 100) : 0}%`,
-                                }}
-                              />
-                            </div>
-                            <span className="text-right font-semibold tabular-nums text-slate-900">
-                              {opt.count}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-
-                      {question.nominationNotes.length > 0 && (
-                        <div className="mt-3 rounded-xl border border-slate-100 bg-slate-50/70 p-4 space-y-2">
-                          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-600">
-                            <MessageSquare className="h-3.5 w-3.5" />
-                            Anonymous nomination notes ({question.nominationNotes.length})
-                          </div>
-                          <ul className="space-y-1.5 text-sm text-slate-700">
-                            {question.nominationNotes.map((note, idx) => (
-                              <li key={idx} className="rounded-lg bg-white border border-slate-100 px-3 py-2">
-                                “{note}”
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Action buttons matching Reference Image 2 */}
-              <div className="flex flex-wrap items-center gap-3 pt-2">
-                {report.pollStatus === 'active' && (
-                  <Button onClick={() => setRemindOpen(true)} disabled={report.pendingCount === 0}>
-                    <Bell className="h-4 w-4" />
-                    Remind pending voters
-                  </Button>
-                )}
-                <Button variant="outline" onClick={() => void handleExportCsv()}>
-                  <Download className="h-4 w-4" />
-                  Export CSV
-                </Button>
-              </div>
+            <CardContent className="p-4 sm:p-6">
+              <ResultsSummary
+                report={report}
+                onRemind={() => setRemindOpen(true)}
+                onExport={() => void exporter.run()}
+                exporting={exporter.exporting}
+              />
             </CardContent>
           </Card>
 
-          {/* Delivery status & Scheduled reminders summary */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <Card>
               <CardHeader className="pb-3">
-                <CardTitle className="text-sm">Notification delivery tracking</CardTitle>
+                <CardTitle as="h3" className="text-sm">
+                  Notification delivery
+                </CardTitle>
                 <CardDescription className="text-xs">
-                  Async queue statuses across WhatsApp and Microsoft Teams.
+                  Queue status across WhatsApp and Microsoft Teams.
                 </CardDescription>
               </CardHeader>
-              <CardContent className="space-y-2 text-xs">
-                <div className="flex justify-between gap-2 py-1 border-b border-slate-100">
-                  <span className="text-slate-600">WhatsApp</span>
-                  <span className="tabular-nums text-slate-800 text-right">
-                    {report.deliverySummary.byChannel.whatsapp.delivered} delivered
-                    {report.deliverySummary.byChannel.whatsapp.read > 0
-                      ? ` (${report.deliverySummary.byChannel.whatsapp.read} read)`
-                      : ''}
-                    {report.deliverySummary.byChannel.whatsapp.sent > 0
-                      ? ` · ${report.deliverySummary.byChannel.whatsapp.sent} sent`
-                      : ''}
-                    {report.deliverySummary.byChannel.whatsapp.queued > 0
-                      ? ` · ${report.deliverySummary.byChannel.whatsapp.queued} queued`
-                      : ''}{' '}
-                    · {report.deliverySummary.byChannel.whatsapp.skipped} skipped ·{' '}
-                    {report.deliverySummary.byChannel.whatsapp.failed} failed
-                  </span>
+              <CardContent>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <caption className="sr-only">Delivery counts by channel</caption>
+                    <thead className="text-slate-600">
+                      <tr className="border-b border-slate-100">
+                        <th scope="col" className="py-1.5 pr-2 font-medium">Channel</th>
+                        <th scope="col" className="px-1.5 py-1.5 text-right font-medium">Sent</th>
+                        <th scope="col" className="px-1.5 py-1.5 text-right font-medium">Delivered</th>
+                        <th scope="col" className="px-1.5 py-1.5 text-right font-medium">Skipped</th>
+                        <th scope="col" className="py-1.5 pl-1.5 text-right font-medium">Failed</th>
+                      </tr>
+                    </thead>
+                    <tbody className="tabular-nums text-slate-800">
+                      {channelRows.map(([name, s]) => (
+                        <tr key={name} className="border-b border-slate-50 last:border-0">
+                          <th scope="row" className="py-2 pr-2 font-medium text-slate-700">{name}</th>
+                          <td className="px-1.5 py-2 text-right">{s.sent + s.queued}</td>
+                          <td className="px-1.5 py-2 text-right">
+                            {s.delivered}
+                            {s.read > 0 && <span className="text-slate-600"> ({s.read} read)</span>}
+                          </td>
+                          <td className="px-1.5 py-2 text-right">{s.skipped}</td>
+                          <td className="py-2 pl-1.5 text-right">{s.failed}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
-                <div className="flex justify-between gap-2 py-1">
-                  <span className="text-slate-600">Microsoft Teams</span>
-                  <span className="tabular-nums text-slate-800 text-right">
-                    {report.deliverySummary.byChannel.teams.delivered} delivered
-                    {report.deliverySummary.byChannel.teams.sent > 0
-                      ? ` · ${report.deliverySummary.byChannel.teams.sent} sent`
-                      : ''}
-                    {report.deliverySummary.byChannel.teams.queued > 0
-                      ? ` · ${report.deliverySummary.byChannel.teams.queued} queued`
-                      : ''}{' '}
-                    · {report.deliverySummary.byChannel.teams.skipped} skipped ·{' '}
-                    {report.deliverySummary.byChannel.teams.failed} failed
-                  </span>
-                </div>
+                <p className="mt-2 text-[11px] text-slate-600">“Sent” includes messages still queued.</p>
               </CardContent>
             </Card>
 
             <Card>
               <CardHeader className="pb-3">
-                <CardTitle className="text-sm">Scheduled reminders</CardTitle>
+                <CardTitle as="h3" className="text-sm">
+                  Scheduled reminders
+                </CardTitle>
                 <CardDescription className="text-xs">
                   Non-voters are re-verified right before dispatch.
                 </CardDescription>
               </CardHeader>
               <CardContent className="text-xs">
                 {report.scheduledReminders.length === 0 ? (
-                  <p className="text-slate-500">No scheduled reminders for this poll.</p>
+                  <p className="text-slate-600">No scheduled reminders for this poll.</p>
                 ) : (
-                  <ul className="space-y-1.5">
+                  <ul className="space-y-2">
                     {report.scheduledReminders.map((rem) => (
-                      <li key={rem.id} className="flex items-center justify-between">
-                        <span className="text-slate-700">
+                      <li key={rem.id} className="flex items-center justify-between gap-2">
+                        <span className="text-slate-800">
                           {formatDateTime(rem.scheduledAt)} ({rem.channels.join(', ')})
                         </span>
-                        <Badge variant={rem.status === 'dispatched' ? 'active' : 'info'}>
-                          {rem.status}
-                        </Badge>
+                        <Badge variant={rem.status === 'dispatched' ? 'active' : 'info'}>{rem.status}</Badge>
                       </li>
                     ))}
                   </ul>
@@ -307,42 +253,74 @@ export function PollResultsPage() {
             </Card>
           </div>
 
-          {/* Pending non-voters list (for reminders only — never linked to ballots) */}
           <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="text-sm">
-                Pending voters ({report.pendingVoters.length})
+            <CardHeader className="gap-1 pb-3">
+              <CardTitle as="h3" className="text-sm">
+                Pending voters ({pendingVoters.length})
               </CardTitle>
               <CardDescription className="text-xs">
-                Eligible employees who have not yet submitted a ballot.
+                Eligible employees who have not voted yet. This list is used for reminders only and is never
+                linked to ballots.
               </CardDescription>
             </CardHeader>
-            <CardContent>
-              {report.pendingVoters.length === 0 ? (
-                <p className="text-sm text-emerald-700">All eligible employees have voted.</p>
+            <CardContent className="space-y-3">
+              {pendingVoters.length === 0 ? (
+                <p className="text-sm text-emerald-800">All eligible employees have voted.</p>
               ) : (
-                <div className="divide-y divide-slate-100 text-sm">
-                  {report.pendingVoters.map((voter) => (
-                    <div key={voter.employeeRecordId} className="py-2.5 flex items-center justify-between gap-2">
-                      <div>
-                        <div className="font-medium text-slate-900">{voter.employeeName}</div>
-                        <div className="text-xs text-slate-500">
-                          {voter.corporateEmail ?? voter.employeeId}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <Badge variant={voter.whatsappOptIn ? 'active' : 'draft'}>
-                          WA {voter.whatsappOptIn ? 'opt-in' : 'no opt-in'}
-                        </Badge>
-                        <Badge
-                          variant={voter.teamsAuthorized && voter.hasEntraObjectId ? 'active' : 'draft'}
-                        >
-                          Teams {voter.teamsAuthorized && voter.hasEntraObjectId ? 'ready' : 'unavailable'}
-                        </Badge>
-                      </div>
+                <>
+                  {pendingVoters.length > PENDING_PREVIEW && (
+                    <div className="relative sm:max-w-xs">
+                      <Search
+                        className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500"
+                        aria-hidden="true"
+                      />
+                      <Input
+                        type="search"
+                        aria-label="Search pending voters"
+                        placeholder="Search pending voters"
+                        className="pl-9"
+                        value={pendingSearch}
+                        onChange={(e) => setPendingSearch(e.target.value)}
+                      />
                     </div>
-                  ))}
-                </div>
+                  )}
+                  <ul className="divide-y divide-slate-100 text-sm">
+                    {visiblePending.map((voter) => {
+                      const teamsReady = voter.teamsAuthorized && voter.hasEntraObjectId;
+                      return (
+                        <li
+                          key={voter.employeeRecordId}
+                          className="flex flex-wrap items-center justify-between gap-2 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate font-medium text-slate-900">{voter.employeeName}</p>
+                            <p className="truncate text-xs text-slate-600">
+                              {voter.corporateEmail ?? voter.employeeId}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <Badge variant={voter.whatsappOptIn ? 'active' : 'draft'}>
+                              WhatsApp {voter.whatsappOptIn ? 'opt-in' : 'no opt-in'}
+                            </Badge>
+                            <Badge variant={teamsReady ? 'active' : 'draft'}>
+                              Teams {teamsReady ? 'ready' : 'unavailable'}
+                            </Badge>
+                          </div>
+                        </li>
+                      );
+                    })}
+                    {visiblePending.length === 0 && (
+                      <li className="py-4 text-center text-slate-600">No pending voters match your search.</li>
+                    )}
+                  </ul>
+                  {!pendingSearch && filteredPending.length > PENDING_PREVIEW && (
+                    <Button variant="ghost" size="sm" onClick={() => setShowAllPending((v) => !v)}>
+                      {showAllPending
+                        ? 'Show fewer'
+                        : `Show all ${filteredPending.length} pending voters`}
+                    </Button>
+                  )}
+                </>
               )}
             </CardContent>
           </Card>
@@ -350,16 +328,28 @@ export function PollResultsPage() {
       )}
 
       {report && (
-        <ReminderDialog
-          open={remindOpen}
-          onOpenChange={setRemindOpen}
-          eventId={eventId}
-          pollId={report.pollId}
-          pollTitle={report.pollTitle}
-          pollDeadline={report.deadline}
-          pendingCount={report.pendingCount}
-          onDispatched={() => void loadReport()}
-        />
+        <>
+          <ReminderDialog
+            open={remindOpen}
+            onOpenChange={setRemindOpen}
+            eventId={eventId}
+            pollId={report.pollId}
+            pollTitle={report.pollTitle}
+            pollDeadline={report.deadline}
+            pendingCount={report.pendingCount}
+            reachable={reachableCounts(report.pendingVoters)}
+            onDispatched={() => void loadReport()}
+          />
+          <ConfirmDialog
+            open={confirmClose}
+            onOpenChange={setConfirmClose}
+            title="Close this poll?"
+            description="Employees will no longer be able to vote. Results stay available. This cannot be undone."
+            confirmLabel="Close poll"
+            variant="destructive"
+            onConfirm={handleClosePoll}
+          />
+        </>
       )}
     </AppShell>
   );

@@ -1,22 +1,33 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { useParams, useSearchParams } from 'react-router-dom';
 import type { EmployeeRecord, EventRecord, PollRecord } from '@eventvote/shared';
-import { ArrowLeft, Calendar, Users } from 'lucide-react';
+import { Calendar, Users } from 'lucide-react';
 import { api, ApiClientError } from '@/lib/api';
-import { cn, formatShortDate } from '@/lib/utils';
+import { formatShortDate, pluralize } from '@/lib/utils';
+import { useDocumentTitle } from '@/lib/hooks';
 import { AppShell } from '@/components/layout/AppShell';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
 import { StatusBadge } from '@/components/ui/badge';
+import { BackLink, PageHeader } from '@/components/ui/page-header';
+import { PageSkeleton } from '@/components/ui/skeleton';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { EventOverviewTab } from '@/components/events/EventOverviewTab';
 import { EventEmployeesTab } from '@/components/events/EventEmployeesTab';
 import { EventPollsTab } from '@/components/events/EventPollsTab';
 import { EventResultsTab } from '@/components/events/EventResultsTab';
 
 type TabKey = 'overview' | 'employees' | 'polls' | 'results';
+const TAB_KEYS: TabKey[] = ['overview', 'employees', 'polls', 'results'];
+
+function isTabKey(value: string | null): value is TabKey {
+  return value !== null && (TAB_KEYS as string[]).includes(value);
+}
 
 export function EventDetailPage() {
   const { eventId = '' } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab = (searchParams.get('tab') as TabKey) || 'polls';
+  const requestedTab = searchParams.get('tab');
 
   const [event, setEvent] = useState<EventRecord | null>(null);
   const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
@@ -24,131 +35,149 @@ export function EventDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const loadAll = useCallback(async () => {
-    if (!eventId) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const [evtRes, empRes, pollRes] = await Promise.all([
-        api.getEvent(eventId),
-        api.listEmployees(eventId),
-        api.listPolls(eventId),
-      ]);
-      setEvent(evtRes.event);
-      setEmployees(empRes.employees);
-      setPolls(pollRes.polls);
-    } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : 'Unable to load event details.');
-    } finally {
-      setLoading(false);
-    }
-  }, [eventId]);
+  useDocumentTitle(event?.title ?? 'Event');
+
+  /**
+   * `silent` refreshes keep the current screen mounted so open dialogs and form state
+   * survive mutations (import, toggles, status changes).
+   */
+  const loadAll = useCallback(
+    async (opts: { silent?: boolean } = {}) => {
+      if (!eventId) return;
+      if (!opts.silent) setLoading(true);
+      setError(null);
+      try {
+        const [evtRes, empRes, pollRes] = await Promise.all([
+          api.getEvent(eventId),
+          api.listEmployees(eventId),
+          api.listPolls(eventId),
+        ]);
+        setEvent(evtRes.event);
+        setEmployees(empRes.employees);
+        setPolls(pollRes.polls);
+      } catch (err) {
+        if (!opts.silent) {
+          setError(err instanceof ApiClientError ? err.message : 'Unable to load event details.');
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [eventId]
+  );
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
-  const setTab = (tab: TabKey) => {
-    setSearchParams({ tab }, { replace: true });
+  // New events (nothing set up yet) land on the Overview checklist; everyone else on Polls.
+  const defaultTab: TabKey = employees.length === 0 && polls.length === 0 ? 'overview' : 'polls';
+  const activeTab: TabKey = isTabKey(requestedTab) ? requestedTab : defaultTab;
+
+  const setTab = (tab: string) => {
+    if (isTabKey(tab)) setSearchParams({ tab }, { replace: true });
   };
 
-  const tabs: Array<{ key: TabKey; label: string }> = [
+  const tabs: Array<{ key: TabKey; label: string; count?: number }> = [
     { key: 'overview', label: 'Overview' },
-    { key: 'employees', label: 'Employees' },
-    { key: 'polls', label: 'Polls' },
+    { key: 'employees', label: 'Employees', count: employees.length },
+    { key: 'polls', label: 'Polls', count: polls.length },
     { key: 'results', label: 'Results' },
   ];
 
   return (
     <AppShell>
       {loading ? (
-        <div className="py-16 text-center text-sm text-slate-500">Loading event...</div>
+        <PageSkeleton label="Loading event" />
       ) : error || !event ? (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 p-6 text-sm text-rose-700 space-y-3">
-          <p>{error ?? 'Event not found.'}</p>
-          <Link to="/events" className="inline-flex items-center gap-1 font-medium text-[#1D6CF2]">
-            <ArrowLeft className="h-4 w-4" />
-            Back to Events
-          </Link>
+        <div className="space-y-4">
+          <BackLink to="/events">Events</BackLink>
+          <Alert
+            variant="error"
+            title="Event could not be loaded"
+            action={
+              <Button variant="outline" size="sm" onClick={() => void loadAll()}>
+                Try again
+              </Button>
+            }
+          >
+            {error ?? 'Event not found.'}
+          </Alert>
         </div>
       ) : (
         <div className="space-y-6">
-          {/* Header matching Reference Image 1 (right screen) */}
-          <div className="space-y-2.5">
-            <Link
-              to="/events"
-              className="inline-flex items-center gap-1.5 text-sm text-slate-500 hover:text-slate-900 transition-colors"
-            >
-              <ArrowLeft className="h-4 w-4" />
-              <span>Events</span>
-            </Link>
-
-            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
-              {event.title}
-            </h1>
-
-            <div className="flex flex-wrap items-center gap-3 text-sm text-slate-600">
-              <span className="inline-flex items-center gap-1.5">
-                <Calendar className="h-4 w-4 text-slate-400" />
-                {formatShortDate(event.eventDate)}
-              </span>
-              <span className="text-slate-300">|</span>
-              <span className="inline-flex items-center gap-1.5">
-                <Users className="h-4 w-4 text-slate-400" />
-                {employees.length} employees
-              </span>
-              <span className="text-slate-300">|</span>
-              <StatusBadge status={event.status} />
-            </div>
+          <div className="space-y-3">
+            <BackLink to="/events">Events</BackLink>
+            <PageHeader
+              title={event.title}
+              meta={
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pt-1 text-sm text-slate-700">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Calendar className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                    {formatShortDate(event.eventDate)}
+                  </span>
+                  <span className="text-slate-300" aria-hidden="true">
+                    |
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <Users className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                    {pluralize(employees.length, 'employee')}
+                  </span>
+                  <span className="text-slate-300" aria-hidden="true">
+                    |
+                  </span>
+                  <StatusBadge status={event.status} />
+                </div>
+              }
+            />
           </div>
 
-          {/* Horizontal underline tabs matching Image 1 */}
-          <div className="border-b border-slate-200">
-            <nav className="-mb-px flex gap-6 overflow-x-auto" aria-label="Event tabs">
-              {tabs.map((tab) => {
-                const selected = activeTab === tab.key;
-                return (
-                  <button
-                    key={tab.key}
-                    type="button"
-                    onClick={() => setTab(tab.key)}
-                    className={cn(
-                      'whitespace-nowrap border-b-2 pb-3 text-sm font-medium transition-colors cursor-pointer',
-                      selected
-                        ? 'border-[#1D6CF2] text-[#1D6CF2]'
-                        : 'border-transparent text-slate-600 hover:text-slate-900'
-                    )}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </nav>
-          </div>
+          <Tabs value={activeTab} onValueChange={setTab}>
+            <TabsList aria-label="Event sections">
+              {tabs.map((tab) => (
+                <TabsTrigger key={tab.key} value={tab.key}>
+                  {tab.label}
+                  {tab.count !== undefined && (
+                    <span
+                      className="rounded-full bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-slate-700"
+                      aria-label={`${tab.count} ${tab.label.toLowerCase()}`}
+                    >
+                      {tab.count}
+                    </span>
+                  )}
+                </TabsTrigger>
+              ))}
+            </TabsList>
 
-          {/* Tab content */}
-          {activeTab === 'overview' && (
-            <EventOverviewTab
-              event={{ ...event, employeeCount: employees.length, pollCount: polls.length }}
-              onUpdated={(updated) => setEvent(updated)}
-              onNavigateTab={(t) => setTab(t)}
-            />
-          )}
-          {activeTab === 'employees' && (
-            <EventEmployeesTab
-              eventId={event.id}
-              employees={employees}
-              onChanged={() => void loadAll()}
-            />
-          )}
-          {activeTab === 'polls' && (
-            <EventPollsTab
-              event={{ ...event, employeeCount: employees.length, pollCount: polls.length }}
-              polls={polls}
-              onRefresh={() => void loadAll()}
-            />
-          )}
-          {activeTab === 'results' && <EventResultsTab eventId={event.id} polls={polls} />}
+            <TabsContent value="overview">
+              <EventOverviewTab
+                event={{ ...event, employeeCount: employees.length, pollCount: polls.length }}
+                polls={polls}
+                onUpdated={(updated) => {
+                  setEvent(updated);
+                  void loadAll({ silent: true });
+                }}
+                onNavigateTab={(t) => setTab(t)}
+              />
+            </TabsContent>
+            <TabsContent value="employees">
+              <EventEmployeesTab
+                eventId={event.id}
+                employees={employees}
+                onChanged={() => void loadAll({ silent: true })}
+              />
+            </TabsContent>
+            <TabsContent value="polls">
+              <EventPollsTab
+                event={{ ...event, employeeCount: employees.length, pollCount: polls.length }}
+                polls={polls}
+                onRefresh={() => void loadAll({ silent: true })}
+              />
+            </TabsContent>
+            <TabsContent value="results">
+              <EventResultsTab eventId={event.id} polls={polls} onNavigateTab={(t) => setTab(t)} />
+            </TabsContent>
+          </Tabs>
         </div>
       )}
     </AppShell>

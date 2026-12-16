@@ -5,6 +5,11 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+/** Client-generated identifiers for poll questions/options (not security sensitive). */
+export function makeId(prefix: string): string {
+  return `${prefix}_${Math.random().toString(36).slice(2, 9)}`;
+}
+
 export function formatShortDate(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
@@ -38,6 +43,23 @@ export function formatCompactDeadline(iso: string): string {
     minute: '2-digit',
     hour12: true,
   }).format(date);
+}
+
+/** "in 3 days", "in 2 hours", "5 minutes ago". Used next to absolute deadlines. */
+export function formatRelativeTime(iso: string, now: number = Date.now()): string {
+  const target = Date.parse(iso);
+  if (Number.isNaN(target)) return '';
+  const diffSec = Math.round((target - now) / 1000);
+  const abs = Math.abs(diffSec);
+  const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
+  if (abs < 60) return rtf.format(diffSec, 'second');
+  if (abs < 3600) return rtf.format(Math.round(diffSec / 60), 'minute');
+  if (abs < 86400) return rtf.format(Math.round(diffSec / 3600), 'hour');
+  return rtf.format(Math.round(diffSec / 86400), 'day');
+}
+
+export function pluralize(count: number, singular: string, plural = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : plural}`;
 }
 
 export function toLocalDateTimeInputValue(iso: string): string {
