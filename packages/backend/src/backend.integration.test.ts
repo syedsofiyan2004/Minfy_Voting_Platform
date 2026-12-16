@@ -5,6 +5,7 @@ import { createAppContainer } from './container.js';
 import { handleApiRequest } from './api/router.js';
 import { FakeMessagingAdapter } from './notifications/fake-adapter.js';
 import { TeamsProactiveAdapter } from './notifications/teams-adapter.js';
+import { parseWhatsAppWebhookSecretString } from './notifications/whatsapp-webhook.js';
 
 function createTestEnv() {
   const config = loadConfig({
@@ -544,5 +545,16 @@ describe('Cognito/Entra claim mapping and adapter failure resilience', () => {
     expect(res.status).toBe('failed');
     expect(res.retryable).toBe(false);
     expect(res.reason).toContain('not valid JSON');
+  });
+
+  it('treats an unpopulated or malformed WhatsApp secret as unconfigured so the webhook fails closed', () => {
+    expect(parseWhatsAppWebhookSecretString('h7#Kx9!placeholder-random-string')).toEqual({});
+    expect(parseWhatsAppWebhookSecretString('["not","an","object"]')).toEqual({});
+    expect(parseWhatsAppWebhookSecretString(undefined)).toEqual({ appSecret: undefined, webhookVerifyToken: undefined });
+    expect(parseWhatsAppWebhookSecretString('{"appSecret":"","webhookVerifyToken":42}')).toEqual({ appSecret: undefined, webhookVerifyToken: undefined });
+    expect(parseWhatsAppWebhookSecretString('{"appSecret":"app-secret-value","webhookVerifyToken":"verify-value","accessToken":"x"}')).toEqual({
+      appSecret: 'app-secret-value',
+      webhookVerifyToken: 'verify-value',
+    });
   });
 });

@@ -2,6 +2,7 @@ import * as cdk from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { describe, expect, it } from 'vitest';
 import { EventVotingStack, type EventVotingStackProps } from './event-voting-stack.js';
+import { SPA_ROUTING_FUNCTION_CODE } from './spa-routing.js';
 
 const ENTRA_SECRET_ARN =
   'arn:aws:secretsmanager:ap-south-1:123456789012:secret:eventvote/staging/entra-oidc-AbCdEf';
@@ -77,6 +78,21 @@ describe('EventVotingStack CDK synthesis', () => {
           }),
         ]),
       }),
+    });
+
+    // SPA routing via a viewer-request function on the default behavior only; no distribution-wide
+    // custom error responses, so /api/* 403/404 responses reach clients unchanged
+    const distribution = Object.values(template.findResources('AWS::CloudFront::Distribution'))[0] as {
+      Properties: { DistributionConfig: Record<string, unknown> & { CacheBehaviors: Array<Record<string, unknown>>; DefaultCacheBehavior: Record<string, unknown> } };
+    };
+    expect(distribution.Properties.DistributionConfig.CustomErrorResponses).toBeUndefined();
+    expect(distribution.Properties.DistributionConfig.DefaultCacheBehavior.FunctionAssociations).toEqual([
+      expect.objectContaining({ EventType: 'viewer-request' }),
+    ]);
+    const apiBehavior = distribution.Properties.DistributionConfig.CacheBehaviors.find((b) => b.PathPattern === '/api/*');
+    expect(apiBehavior?.FunctionAssociations).toBeUndefined();
+    template.hasResourceProperties('AWS::CloudFront::Function', {
+      FunctionConfig: Match.objectLike({ Runtime: 'cloudfront-js-2.0' }),
     });
 
     // Cognito + Hosted UI Domain + Entra OIDC provider + event-handlers group
@@ -190,6 +206,27 @@ describe('EventVotingStack CDK synthesis', () => {
         Variables: Match.objectLike({ WHATSAPP_TEMPLATE_LANGUAGE: 'en_US', TEAMS_TENANT_ID: '' }),
       },
     });
+  });
+
+  describe('SPA routing CloudFront Function', () => {
+    const handler = new Function(`${SPA_ROUTING_FUNCTION_CODE}; return handler;`)() as (event: {
+      request: { uri: string };
+    }) => { uri: string };
+    const route = (uri: string) => handler({ request: { uri } }).uri;
+
+    it.each(['/events', '/events/evt_0485bd87-071', '/vote/poll_89742d16-103', '/auth/callback', '/events/'])(
+      'serves index.html for client route %s',
+      (uri) => {
+        expect(route(uri)).toBe('/index.html');
+      }
+    );
+
+    it.each(['/', '/index.html', '/config.json', '/favicon.svg', '/assets/index-AbC123.js', '/releases/current.json'])(
+      'leaves file path %s unchanged',
+      (uri) => {
+        expect(route(uri)).toBe(uri);
+      }
+    );
   });
 
   describe('Entra OIDC secret validation (fail closed at synth time)', () => {
