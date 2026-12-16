@@ -260,7 +260,7 @@ npm run deploy:staging           # deploys CDK stack, uploads S3 assets + /confi
    - Test `/vote/:pollId` as a non-handler employee and confirm `/events` is blocked (`403`).
 2. **Meta WhatsApp Cloud API** (optional until enabled):
    - Populate `WhatsAppSecretArn` out-of-band with JSON: `{"accessToken":"...","phoneNumberId":"...","appSecret":"...","webhookVerifyToken":"..."}`.
-   - Register the `WhatsAppWebhookUrl` output (`<ApiEndpoint>/api/webhooks/whatsapp`) in Meta Developers with the same verify token and subscribe to message `statuses`.
+   - Register the `WhatsAppWebhookUrl` output (`<ApiEndpoint>/api/webhooks/whatsapp`) in Meta Developers with the same verify token and subscribe to the `messages` webhook field (delivery statuses arrive in it). The IT team's step-by-step guide for both WhatsApp and Teams is [`docs/INTEGRATIONS_SETUP_GUIDE.md`](docs/INTEGRATIONS_SETUP_GUIDE.md).
    - Obtain Meta template approval for `WHATSAPP_TEMPLATE_NAME` (`event_poll_invite`, 4 body text parameters: event title, poll title, vote URL, poll deadline) and record explicit recipient `whatsappOptIn` consent.
 3. **Microsoft Teams proactive notifications** (optional until enabled):
    - Populate `TeamsSecretArn` out-of-band with JSON: `{"clientId":"...","clientSecret":"...","tenantId":"...","teamsAppId":"..."}`.

@@ -52,7 +52,7 @@ Live integrations (Entra ID sign-in, WhatsApp Cloud API, Teams notifications) ar
 | D3 | Record outputs | Frontend release ID, `CloudFrontUrl`, `EntraFederation` (must be `enabled`), `EntraOidcRedirectUri`, `CognitoCallbackUrl`, `WhatsAppWebhookUrl`, secret ARNs | PASS with exception: `CloudFrontUrl` `https://d2k41picwjh9h.cloudfront.net`, API `https://7pqwmzmwxi.execute-api.ap-south-1.amazonaws.com`, User Pool `ap-south-1_5DIxsl70I`, distribution `E2M187U2BXX7GF`. `EntraFederation` = `disabled` (approved Cognito-only deploy) |
 | D4 | Confirm Entra redirect URI | `EntraOidcRedirectUri` output matches the URI registered in P5 | BLOCKED (P5) |
 | D5 | Populate messaging secrets (if enabling) | `WhatsAppSecretArn`: `{"accessToken","phoneNumberId","appSecret","webhookVerifyToken"}`; `TeamsSecretArn`: `{"clientId","clientSecret","tenantId","teamsAppId"}`, set in the console or via `aws secretsmanager put-secret-value` from a secure workstation | BLOCKED (P9, P10). Both secrets still hold the CDK placeholder |
-| D6 | Register WhatsApp webhook | Meta Developers: callback `WhatsAppWebhookUrl`, same verify token, subscribe to message `statuses` | BLOCKED (P9) |
+| D6 | Register WhatsApp webhook | Meta Developers: callback `WhatsAppWebhookUrl`, same verify token, subscribe to the `messages` webhook field (delivery statuses arrive in it). Step-by-step: [`INTEGRATIONS_SETUP_GUIDE.md`](INTEGRATIONS_SETUP_GUIDE.md) | BLOCKED (P9) |
 | D7 | Assign roles | Add handlers to Cognito group `event-handlers`, admins to `event-admins` | PASS for temporary test users only; real handlers OPEN |
 | D8 | Health check | Script checks `<CloudFrontUrl>/api/health` automatically; confirm HTTP 200 | PASS (`authMode` `cognito`, `storageBackend` `dynamodb`) |
 
