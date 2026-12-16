@@ -18,6 +18,7 @@
     "cdk:synth": "npm run synth -w @eventvote/infra",
     "teams:validate": "node scripts/package-teams-app.mjs --validate-template",
     "screenshots": "node scripts/capture-screenshots.mjs",
+    "test:e2e": "node scripts/capture-screenshots.mjs --no-screenshots --with-servers",
     "teams:package": "node scripts/package-teams-app.mjs",
     "deploy:staging:dry-run": "node scripts/deploy-staging.mjs --dry-run",
     "deploy:staging": "node scripts/deploy-staging.mjs"
@@ -32,6 +33,6 @@
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
     "typescript-eslint": "^8.20.0",
-    "vitest": "^3.0.4"
+    "vitest": "^5.1.2"
   }
 }

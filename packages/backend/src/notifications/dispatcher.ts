@@ -469,7 +469,24 @@ export class NotificationProcessor {
     };
 
     const adapter = this.adapters[freshEnvelope.channel];
-    const result = await adapter.send(freshEnvelope);
+    let result: Awaited<ReturnType<ChannelAdapter['send']>>;
+    try {
+      result = await adapter.send(freshEnvelope);
+    } catch (err) {
+      const errorName = err instanceof Error ? err.name : 'UnknownError';
+      await this.repo.updateNotificationJob(envelope.pollId, envelope.jobId, {
+        status: 'failed',
+        reason: `Unexpected ${freshEnvelope.channel} adapter error (${errorName}).`,
+        updatedAt: new Date().toISOString(),
+      });
+      safeLog('error', 'notification.adapter_exception', {
+        pollId: envelope.pollId,
+        channel: envelope.channel,
+        kind: envelope.kind,
+        errorName,
+      });
+      return { retryable: true };
+    }
 
     await this.repo.updateNotificationJob(envelope.pollId, envelope.jobId, {
       status: result.status,

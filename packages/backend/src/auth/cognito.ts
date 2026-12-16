@@ -15,11 +15,31 @@ function getCognitoJwks(region: string, userPoolId: string): ReturnType<typeof c
   return jwks;
 }
 
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function extractCorporateEmail(payload: JWTPayload): string | undefined {
+  const candidates = [
+    readNonEmptyString(payload.email),
+    readNonEmptyString(payload['preferred_username']),
+    readNonEmptyString(payload.upn),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && candidate.includes('@')) {
+      return candidate.toLowerCase();
+    }
+  }
+  return undefined;
+}
+
 export function mapCognitoClaimsToIdentity(
   payload: JWTPayload,
   config: BackendConfig
 ): AuthIdentity {
-  const sub = typeof payload.sub === 'string' ? payload.sub : '';
+  const sub = readNonEmptyString(payload.sub) ?? '';
   if (!sub) {
     throw new UnauthorizedError('Token is missing subject claim.');
   }
@@ -34,32 +54,21 @@ export function mapCognitoClaimsToIdentity(
     role = 'handler';
   }
 
-  const emailClaim =
-    typeof payload.email === 'string'
-      ? payload.email
-      : typeof payload['preferred_username'] === 'string'
-        ? payload['preferred_username']
-        : undefined;
+  const corporateEmail = extractCorporateEmail(payload);
 
   const employeeIdClaim =
-    typeof payload['custom:employee_id'] === 'string' ? payload['custom:employee_id'] : undefined;
+    readNonEmptyString(payload['custom:employee_id']) ?? readNonEmptyString(payload.employeeid);
 
   const entraOidClaim =
-    typeof payload['custom:entra_oid'] === 'string'
-      ? payload['custom:entra_oid']
-      : typeof payload.oid === 'string'
-        ? payload.oid
-        : undefined;
+    readNonEmptyString(payload['custom:entra_oid']) ?? readNonEmptyString(payload.oid);
 
   const displayName =
-    typeof payload.name === 'string' && payload.name.trim()
-      ? payload.name.trim()
-      : emailClaim ?? sub;
+    readNonEmptyString(payload.name) ?? corporateEmail ?? sub;
 
   return {
     subject: sub,
-    entraObjectId: entraOidClaim,
-    corporateEmail: emailClaim ? emailClaim.toLowerCase() : undefined,
+    entraObjectId: entraOidClaim ? entraOidClaim.toLowerCase() : undefined,
+    corporateEmail,
     employeeId: employeeIdClaim ? employeeIdClaim.toUpperCase() : undefined,
     displayName,
     role,
@@ -84,16 +93,11 @@ export async function verifyCognitoToken(
     });
 
     const tokenUse = payload.token_use;
-    if (tokenUse === 'id') {
-      if (payload.aud !== config.cognitoClientId) {
-        throw new UnauthorizedError('Invalid token audience.');
-      }
-    } else if (tokenUse === 'access') {
-      if (payload.client_id !== config.cognitoClientId) {
-        throw new UnauthorizedError('Invalid token client_id.');
-      }
-    } else {
-      throw new UnauthorizedError('Unsupported Cognito token_use claim.');
+    if (tokenUse !== 'id') {
+      throw new UnauthorizedError('Cognito ID token is required for corporate identity verification.');
+    }
+    if (payload.aud !== config.cognitoClientId) {
+      throw new UnauthorizedError('Invalid token audience.');
     }
 
     return mapCognitoClaimsToIdentity(payload, config);

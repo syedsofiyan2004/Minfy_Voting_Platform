@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { mapCognitoClaimsToIdentity } from './auth/cognito.js';
 import { loadConfig } from './config.js';
 import { createAppContainer } from './container.js';
 import { handleApiRequest } from './api/router.js';
 import { FakeMessagingAdapter } from './notifications/fake-adapter.js';
+import { TeamsProactiveAdapter } from './notifications/teams-adapter.js';
 
 function createTestEnv() {
   const config = loadConfig({
@@ -433,11 +435,14 @@ describe('Event Voting Platform end-to-end backend security & workflow', () => {
     expect(report.pendingVoters).toHaveLength(1);
     expect(report.pendingVoters[0].employeeId).toBe('EMP-003');
 
-    // Verify stored ballots contain zero voter identifiers
+    // Verify stored ballots contain zero voter identifiers and coarsened UTC-minute timestamps
     const storedBallots = await container.repo.listAnonymousBallots(pollId);
     expect(JSON.stringify(storedBallots)).not.toContain('employee.a@example.com');
     expect(JSON.stringify(storedBallots)).not.toContain('EMP-001');
     expect(JSON.stringify(storedBallots)).not.toContain(empA.id);
+    for (const b of storedBallots) {
+      expect(b.submittedAt).toMatch(/T\d{2}:\d{2}:00\.000Z$/);
+    }
 
     const csvRes = await request('GET', `/api/events/${eventId}/polls/${pollId}/results.csv`, {
       user: 'handler-1',
@@ -461,5 +466,83 @@ describe('Event Voting Platform end-to-end backend security & workflow', () => {
     });
     expect(closedVote.statusCode).toBe(409);
     expect(closedVote.json.error.code).toBe('POLL_CLOSED');
+  });
+});
+
+describe('Cognito/Entra claim mapping and adapter failure resilience', () => {
+  const baseConfig = loadConfig({
+    APP_ENV: 'test',
+    AUTH_MODE: 'dev',
+    STORAGE_BACKEND: 'memory',
+    MESSAGING_MODE: 'fake',
+    TEAMS_APP_INSTALLED: 'true',
+  });
+
+  it('maps Cognito/Entra ID token claims cleanly with normalized identifiers and group roles', () => {
+    const handler = mapCognitoClaimsToIdentity(
+      {
+        sub: 'cognito-sub-1',
+        email: '  Handler.One@Corp.Example  ',
+        name: 'Handler One',
+        'custom:entra_oid': '  AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE  ',
+        'custom:employee_id': '  emp-101  ',
+        'cognito:groups': ['event-handlers'],
+      },
+      baseConfig
+    );
+    expect(handler.role).toBe('handler');
+    expect(handler.corporateEmail).toBe('handler.one@corp.example');
+    expect(handler.entraObjectId).toBe('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+    expect(handler.employeeId).toBe('EMP-101');
+
+    const fallbackEmployee = mapCognitoClaimsToIdentity(
+      {
+        sub: 'cognito-sub-2',
+        preferred_username: 'Emp.Two@Corp.Example',
+        oid: '11111111-2222-3333-4444-555555555555',
+        employeeid: 'emp-202',
+      },
+      baseConfig
+    );
+    expect(fallbackEmployee.role).toBe('employee');
+    expect(fallbackEmployee.corporateEmail).toBe('emp.two@corp.example');
+    expect(fallbackEmployee.entraObjectId).toBe('11111111-2222-3333-4444-555555555555');
+    expect(fallbackEmployee.employeeId).toBe('EMP-202');
+  });
+
+  it('marks Teams notification as non-retryable failed when secret JSON is invalid', async () => {
+    const adapter = new TeamsProactiveAdapter(baseConfig, {
+      fetchImpl: async () => new Response('{}', { status: 200 }),
+      secretLoader: async () => {
+        throw new SyntaxError('Unexpected token');
+      },
+    });
+    const res = await adapter.send({
+      jobId: 'ntf_1',
+      idempotencyKey: 'k1',
+      eventId: 'evt_1',
+      eventTitle: 'Town Hall',
+      pollId: 'poll_1',
+      pollTitle: 'Awards',
+      pollDeadline: new Date(Date.now() + 3600_000).toISOString(),
+      voteUrl: 'https://events.example.com/vote/poll_1',
+      channel: 'teams',
+      kind: 'invite',
+      employee: {
+        id: 'emp_1',
+        eventId: 'evt_1',
+        employeeName: 'Emp One',
+        mobileNumber: '+12025550101',
+        corporateEmail: 'emp.one@example.com',
+        entraObjectId: '11111111-2222-3333-4444-555555555555',
+        whatsappOptIn: false,
+        teamsAuthorized: true,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    });
+    expect(res.status).toBe('failed');
+    expect(res.retryable).toBe(false);
+    expect(res.reason).toContain('not valid JSON');
   });
 });

@@ -30,6 +30,12 @@ export interface EventVotingStackProps extends cdk.StackProps {
   entraTenantId?: string;
   /** Entra App Registration Client ID (non-secret identifier) */
   entraClientId?: string;
+  /**
+   * Optional ARN of a pre-provisioned AWS Secrets Manager secret containing the
+   * Microsoft Entra ID OIDC client secret (plain string). Required for live Entra
+   * federation so Cognito is never wired to an auto-generated placeholder secret.
+   */
+  entraOidcSecretArn?: string;
   /** Cognito Hosted UI domain prefix (must be globally unique per region) */
   cognitoDomainPrefix?: string;
   /** Approved WhatsApp template name */
@@ -192,11 +198,25 @@ export class EventVotingStack extends cdk.Stack {
 
     const supportedProviders: cognito.UserPoolClientIdentityProvider[] = [];
 
-    // Secrets Manager placeholders (populated out-of-band by IT/Security; never hardcoded)
-    const entraOidcSecret = new secretsmanager.Secret(this, 'EntraOidcClientSecret', {
-      description: 'Microsoft Entra ID OIDC client secret for Cognito federation (populate post-deploy)',
-      removalPolicy: cdk.RemovalPolicy.RETAIN,
-    });
+    if (Boolean(props.entraTenantId) !== Boolean(props.entraClientId)) {
+      throw new Error(
+        'Both entraTenantId and entraClientId must be provided together to enable Microsoft Entra ID OIDC federation.'
+      );
+    }
+
+    // Secrets Manager: import pre-provisioned Entra OIDC secret when provided, otherwise
+    // create a retained placeholder secret (populated out-of-band by IT/Security; never hardcoded).
+    const entraOidcSecret: secretsmanager.ISecret = props.entraOidcSecretArn
+      ? secretsmanager.Secret.fromSecretCompleteArn(
+          this,
+          'EntraOidcClientSecret',
+          props.entraOidcSecretArn
+        )
+      : new secretsmanager.Secret(this, 'EntraOidcClientSecret', {
+          description:
+            'Microsoft Entra ID OIDC client secret for Cognito federation (pre-provision via ENTRA_OIDC_SECRET_ARN before enabling live federation)',
+          removalPolicy: cdk.RemovalPolicy.RETAIN,
+        });
 
     const whatsappSecret = new secretsmanager.Secret(this, 'WhatsAppCloudSecret', {
       description:
@@ -370,6 +390,11 @@ export class EventVotingStack extends cdk.Stack {
       new iam.PolicyStatement({
         actions: ['iam:PassRole'],
         resources: [reminderSchedulerRole.roleArn],
+        conditions: {
+          StringEquals: {
+            'iam:PassedToService': 'scheduler.amazonaws.com',
+          },
+        },
       })
     );
 
@@ -497,6 +522,14 @@ export class EventVotingStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'UserPoolId', { value: this.userPool.userPoolId });
     new cdk.CfnOutput(this, 'UserPoolClientId', { value: this.userPoolClient.userPoolClientId });
     new cdk.CfnOutput(this, 'CognitoDomain', { value: cognitoDomainHost });
+    new cdk.CfnOutput(this, 'EntraOidcRedirectUri', {
+      description: 'Register this Web Redirect URI in the Microsoft Entra ID App Registration',
+      value: `https://${cognitoDomainHost}/oauth2/idpresponse`,
+    });
+    new cdk.CfnOutput(this, 'CognitoCallbackUrl', {
+      description: 'SPA callback URL registered on the Cognito App Client',
+      value: `${resolvedPublicUrl}/auth/callback`,
+    });
     new cdk.CfnOutput(this, 'DynamoTableName', { value: this.table.tableName });
     new cdk.CfnOutput(this, 'FrontendBucketName', { value: frontendBucket.bucketName });
     new cdk.CfnOutput(this, 'EntraOidcSecretArn', { value: entraOidcSecret.secretArn });
@@ -505,11 +538,12 @@ export class EventVotingStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'FrontendRuntimeConfig', {
       description: 'Upload this JSON as /config.json to the private FrontendBucket S3 origin',
       value: cdk.Fn.sub(
-        '{"authMode":"cognito","cognitoDomain":"${CognitoDomain}","cognitoClientId":"${ClientId}","cognitoRedirectUri":"${PublicUrl}/auth/callback","apiBaseUrl":""}',
+        '{"authMode":"cognito","cognitoDomain":"${CognitoDomain}","cognitoClientId":"${ClientId}","cognitoRedirectUri":"${PublicUrl}/auth/callback","cognitoIdentityProvider":"${IdentityProvider}","apiBaseUrl":""}',
         {
           CognitoDomain: cognitoDomainHost,
           ClientId: this.userPoolClient.userPoolClientId,
           PublicUrl: resolvedPublicUrl,
+          IdentityProvider: entraProvider ? entraProvider.providerName : '',
         }
       ),
     });

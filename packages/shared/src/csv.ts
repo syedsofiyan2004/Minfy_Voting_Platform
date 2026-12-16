@@ -118,12 +118,14 @@ export function previewEmployeeCsv(
 
   const seenEmails = new Set<string>();
   const seenEmployeeIds = new Set<string>();
+  const seenEntraOids = new Set<string>();
   const seenPhones = new Set<string>();
 
   if (!replaceExisting) {
     for (const emp of existingEmployees) {
       if (emp.corporateEmail) seenEmails.add(emp.corporateEmail.toLowerCase());
       if (emp.employeeId) seenEmployeeIds.add(emp.employeeId.toUpperCase());
+      if (emp.entraObjectId) seenEntraOids.add(emp.entraObjectId.trim().toLowerCase());
       if (emp.mobileNumber) seenPhones.add(emp.mobileNumber);
     }
   }
@@ -170,6 +172,7 @@ export function previewEmployeeCsv(
     }
 
     const employeeId = rawEmployeeId ? rawEmployeeId.toUpperCase() : undefined;
+    const entraObjectId = rawEntraOid ? rawEntraOid.toLowerCase() : undefined;
 
     if (!corporateEmail && !employeeId) {
       issues.push({
@@ -196,6 +199,14 @@ export function previewEmployeeCsv(
         severity: 'error',
       });
     }
+    if (entraObjectId && seenEntraOids.has(entraObjectId)) {
+      isDuplicate = true;
+      issues.push({
+        field: 'entra_object_id',
+        message: `Duplicate Entra object ID: ${entraObjectId}`,
+        severity: 'error',
+      });
+    }
     if (phoneResult.valid && seenPhones.has(phoneResult.normalized)) {
       issues.push({
         field: 'mobile_number',
@@ -215,6 +226,7 @@ export function previewEmployeeCsv(
       validCount += 1;
       if (corporateEmail) seenEmails.add(corporateEmail);
       if (employeeId) seenEmployeeIds.add(employeeId);
+      if (entraObjectId) seenEntraOids.add(entraObjectId);
       if (phoneResult.valid) seenPhones.add(phoneResult.normalized);
     } else if (status === 'duplicate') {
       duplicateCount += 1;
@@ -232,7 +244,7 @@ export function previewEmployeeCsv(
               mobileNumber: phoneResult.normalized,
               corporateEmail,
               employeeId,
-              entraObjectId: rawEntraOid || undefined,
+              entraObjectId,
               whatsappOptIn: parseBooleanFlag(rawObj.whatsapp_opt_in, false),
               teamsAuthorized: parseBooleanFlag(rawObj.teams_authorized, false),
             }

@@ -4,6 +4,7 @@ import {
   employeeInputSchema,
   normalizeEmail,
   normalizeEmployeeId,
+  normalizeEntraObjectId,
   normalizePhoneNumber,
   previewEmployeeCsv,
   updateEmployeeSchema,
@@ -132,6 +133,9 @@ export class EmployeeService {
       mobileNumber: normalizedPhone,
       corporateEmail: normalizeEmail(typeof raw.corporateEmail === 'string' ? raw.corporateEmail : undefined),
       employeeId: normalizeEmployeeId(typeof raw.employeeId === 'string' ? raw.employeeId : undefined),
+      entraObjectId: normalizeEntraObjectId(
+        typeof raw.entraObjectId === 'string' ? raw.entraObjectId : undefined
+      ),
     });
 
     if (!parsed.success) {
@@ -139,7 +143,12 @@ export class EmployeeService {
     }
 
     const existing = await this.repo.listEmployees(eventId);
-    this.assertNoDuplicateIdentity(existing, parsed.data.corporateEmail, parsed.data.employeeId);
+    this.assertNoDuplicateIdentity(
+      existing,
+      parsed.data.corporateEmail,
+      parsed.data.employeeId,
+      parsed.data.entraObjectId
+    );
 
     const now = new Date().toISOString();
     const record: EmployeeRecord = {
@@ -201,11 +210,17 @@ export class EmployeeService {
       );
     }
 
+    const nextEntraOid =
+      parsed.data.entraObjectId !== undefined
+        ? normalizeEntraObjectId(parsed.data.entraObjectId)
+        : existingRecord.entraObjectId;
+
     const all = await this.repo.listEmployees(eventId);
     this.assertNoDuplicateIdentity(
       all.filter((e) => e.id !== employeeRecordId),
       nextEmail,
-      nextEmpId
+      nextEmpId,
+      nextEntraOid
     );
 
     const updated: EmployeeRecord = {
@@ -214,10 +229,7 @@ export class EmployeeService {
       mobileNumber: parsed.data.mobileNumber ?? existingRecord.mobileNumber,
       corporateEmail: nextEmail,
       employeeId: nextEmpId,
-      entraObjectId:
-        parsed.data.entraObjectId !== undefined
-          ? parsed.data.entraObjectId || undefined
-          : existingRecord.entraObjectId,
+      entraObjectId: nextEntraOid,
       whatsappOptIn: parsed.data.whatsappOptIn ?? existingRecord.whatsappOptIn,
       teamsAuthorized: parsed.data.teamsAuthorized ?? existingRecord.teamsAuthorized,
       updatedAt: new Date().toISOString(),
@@ -242,13 +254,17 @@ export class EmployeeService {
   private assertNoDuplicateIdentity(
     existing: EmployeeRecord[],
     email: string | undefined,
-    employeeId: string | undefined
+    employeeId: string | undefined,
+    entraObjectId?: string | undefined
   ): void {
     if (email && existing.some((e) => normalizeEmail(e.corporateEmail) === email)) {
       throw new ConflictError(`An employee with corporate email ${email} already exists in this event.`, 'DUPLICATE_EMAIL');
     }
     if (employeeId && existing.some((e) => normalizeEmployeeId(e.employeeId) === employeeId)) {
       throw new ConflictError(`An employee with employee ID ${employeeId} already exists in this event.`, 'DUPLICATE_EMPLOYEE_ID');
+    }
+    if (entraObjectId && existing.some((e) => normalizeEntraObjectId(e.entraObjectId) === entraObjectId)) {
+      throw new ConflictError('An employee with this Microsoft Entra object ID already exists in this event.', 'DUPLICATE_ENTRA_OID');
     }
   }
 }

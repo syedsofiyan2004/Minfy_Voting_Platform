@@ -85,3 +85,28 @@ jobs:
         env:
           DYNAMODB_LOCAL_ENDPOINT: http://localhost:8000
         run: npx vitest run packages/backend/src/dynamodb.integration.test.ts
+
+  browser-journeys:
+    name: Browser Journey & Accessibility Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build shared workspace
+        run: npm run build -w @eventvote/shared
+
+      - name: Install Chromium for Playwright
+        run: npx playwright-core install chromium --with-deps
+
+      - name: Run automated browser journey checks
+        run: npm run test:e2e

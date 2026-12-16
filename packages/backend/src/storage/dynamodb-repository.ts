@@ -366,7 +366,7 @@ export class DynamoDbRepository implements Repository {
       employeeRecordId: input.employeeRecordId,
       identityKey: input.identityKey,
       identityKeys: lockKeys,
-      votedAt: input.ballot.submittedAt,
+      votedAt: input.nowIso,
     };
 
     const eventCheckIdx = 0;
@@ -458,7 +458,7 @@ export class DynamoDbRepository implements Repository {
             pollId: input.pollId,
             eventId: input.eventId,
             primaryIdentityKey: input.identityKey,
-            votedAt: input.ballot.submittedAt,
+            votedAt: input.nowIso,
           },
           ConditionExpression: 'attribute_not_exists(PK)',
         },

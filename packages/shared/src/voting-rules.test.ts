@@ -90,9 +90,24 @@ describe('matchEmployeeIdentity', () => {
   it('matches by authoritative corporate identity only (never name/phone)', () => {
     expect(matchEmployeeIdentity({ corporateEmail: 'EMPLOYEE.A@example.com' }, [empA, empB])?.id).toBe('emp-rec-a');
     expect(matchEmployeeIdentity({ employeeId: 'emp-002' }, [empA, empB])?.id).toBe('emp-rec-b');
-    expect(matchEmployeeIdentity({ entraObjectId: 'oid-a' }, [empA, empB])?.id).toBe('emp-rec-a');
+    expect(matchEmployeeIdentity({ entraObjectId: 'OID-A' }, [empA, empB])?.id).toBe('emp-rec-a');
     expect(matchEmployeeIdentity({}, [empA, empB])).toBeUndefined();
     expect(matchEmployeeIdentity({ corporateEmail: 'unlisted@example.com' }, [empA, empB])).toBeUndefined();
+  });
+
+  it('refuses to match a roster row when Entra OID or employee ID contradicts the token', () => {
+    expect(
+      matchEmployeeIdentity(
+        { entraObjectId: 'oid-different', corporateEmail: 'employee.a@example.com' },
+        [empA, empB]
+      )
+    ).toBeUndefined();
+    expect(
+      matchEmployeeIdentity(
+        { corporateEmail: 'employee.b@example.com', employeeId: 'EMP-999' },
+        [empA, empB]
+      )
+    ).toBeUndefined();
   });
 });
 
@@ -180,6 +195,24 @@ describe('poll immutability and deadline rules', () => {
         baseEvent
       )
     ).toBe(false);
+    expect(
+      canHandlerAccessEvent(
+        { subject: 'HANDLER-2', displayName: 'H2', role: 'handler', groups: ['event-handlers'] },
+        baseEvent
+      )
+    ).toBe(true);
+    expect(
+      canHandlerAccessEvent(
+        {
+          subject: 'sub-99',
+          corporateEmail: 'Handler.Two@Example.com',
+          displayName: 'H2',
+          role: 'handler',
+          groups: ['event-handlers'],
+        },
+        { ...baseEvent, assignedHandlerIds: ['handler.two@example.com'] }
+      )
+    ).toBe(true);
     expect(
       canHandlerAccessEvent(
         { subject: 'emp-1', displayName: 'Emp', role: 'employee', groups: [] },

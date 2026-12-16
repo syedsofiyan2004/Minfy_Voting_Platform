@@ -20,16 +20,24 @@ export function normalizeEmployeeId(employeeId: string | undefined): string | un
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+export function normalizeEntraObjectId(oid: string | undefined): string | undefined {
+  if (!oid) return undefined;
+  const trimmed = oid.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 /**
  * Matches an authenticated corporate identity to an event's employee roster.
  * Authoritative corporate identities ONLY: Entra Object ID, corporate email, or employee ID.
  * NEVER matches on display name or phone number alone.
+ * Refuses to match a roster row when both the SSO token and the roster row carry
+ * an Entra Object ID (or employee ID) that contradicts the other.
  */
 export function matchEmployeeIdentity(
   identity: Pick<AuthIdentity, 'entraObjectId' | 'corporateEmail' | 'employeeId'>,
   employees: EmployeeRecord[]
 ): EmployeeRecord | undefined {
-  const oid = identity.entraObjectId?.trim();
+  const oid = normalizeEntraObjectId(identity.entraObjectId);
   const email = normalizeEmail(identity.corporateEmail);
   const empId = normalizeEmployeeId(identity.employeeId);
 
@@ -37,18 +45,33 @@ export function matchEmployeeIdentity(
     return undefined;
   }
 
+  const hasConflictingOid = (e: EmployeeRecord): boolean => {
+    const empOid = normalizeEntraObjectId(e.entraObjectId);
+    return Boolean(oid && empOid && oid !== empOid);
+  };
+
   if (oid) {
-    const byOid = employees.find((e) => e.entraObjectId && e.entraObjectId === oid);
+    const byOid = employees.find((e) => normalizeEntraObjectId(e.entraObjectId) === oid);
     if (byOid) return byOid;
   }
 
   if (email) {
-    const byEmail = employees.find((e) => normalizeEmail(e.corporateEmail) === email);
+    const byEmail = employees.find((e) => {
+      if (normalizeEmail(e.corporateEmail) !== email) return false;
+      if (hasConflictingOid(e)) return false;
+      const rowEmpId = normalizeEmployeeId(e.employeeId);
+      if (empId && rowEmpId && empId !== rowEmpId) return false;
+      return true;
+    });
     if (byEmail) return byEmail;
   }
 
   if (empId) {
-    const byEmpId = employees.find((e) => normalizeEmployeeId(e.employeeId) === empId);
+    const byEmpId = employees.find((e) => {
+      if (normalizeEmployeeId(e.employeeId) !== empId) return false;
+      if (hasConflictingOid(e)) return false;
+      return true;
+    });
     if (byEmpId) return byEmpId;
   }
 
@@ -63,7 +86,7 @@ export function getVerifiedIdentityKeys(
   identity: Pick<AuthIdentity, 'entraObjectId' | 'corporateEmail' | 'employeeId'>
 ): string[] {
   const keys: string[] = [];
-  const oid = identity.entraObjectId?.trim();
+  const oid = normalizeEntraObjectId(identity.entraObjectId);
   const email = normalizeEmail(identity.corporateEmail);
   const empId = normalizeEmployeeId(identity.employeeId);
   if (oid) keys.push(`oid:${oid}`);
@@ -80,7 +103,7 @@ export function getEmployeeIdentityKeys(
   employee: Pick<EmployeeRecord, 'entraObjectId' | 'corporateEmail' | 'employeeId'>
 ): string[] {
   const keys: string[] = [];
-  const oid = employee.entraObjectId?.trim();
+  const oid = normalizeEntraObjectId(employee.entraObjectId);
   const email = normalizeEmail(employee.corporateEmail);
   const empId = normalizeEmployeeId(employee.employeeId);
   if (oid) keys.push(`oid:${oid}`);
@@ -130,9 +153,9 @@ export function isOptionLinkedToEmployee(
   if (option.linkedEmployeeRecordId && option.linkedEmployeeRecordId === employee.id) {
     return true;
   }
-  const optOid = option.linkedEntraObjectId?.trim();
-  const empOid = employee.entraObjectId?.trim();
-  const idOid = identity?.entraObjectId?.trim();
+  const optOid = normalizeEntraObjectId(option.linkedEntraObjectId);
+  const empOid = normalizeEntraObjectId(employee.entraObjectId);
+  const idOid = normalizeEntraObjectId(identity?.entraObjectId);
   if (optOid && ((empOid && optOid === empOid) || (idOid && optOid === idOid))) {
     return true;
   }
@@ -159,9 +182,9 @@ export function isQuestionTargetingEmployee(
   if (question.targetEmployeeRecordId && question.targetEmployeeRecordId === employee.id) {
     return true;
   }
-  const targetOid = question.targetEntraObjectId?.trim();
-  const empOid = employee.entraObjectId?.trim();
-  const idOid = identity?.entraObjectId?.trim();
+  const targetOid = normalizeEntraObjectId(question.targetEntraObjectId);
+  const empOid = normalizeEntraObjectId(employee.entraObjectId);
+  const idOid = normalizeEntraObjectId(identity?.entraObjectId);
   if (targetOid && ((empOid && targetOid === empOid) || (idOid && targetOid === idOid))) {
     return true;
   }
@@ -424,9 +447,12 @@ export function canHandlerAccessEvent(identity: AuthIdentity, event: EventRecord
   if (identity.role === 'admin') return true;
   if (identity.role !== 'handler') return false;
   if (event.ownerId === identity.subject) return true;
-  if (event.assignedHandlerIds.includes(identity.subject)) return true;
-  if (identity.corporateEmail && event.assignedHandlerIds.includes(identity.corporateEmail.toLowerCase())) {
-    return true;
-  }
+
+  const assigned = new Set(event.assignedHandlerIds.map((s) => s.trim().toLowerCase()));
+  if (assigned.has(identity.subject.trim().toLowerCase())) return true;
+  const email = normalizeEmail(identity.corporateEmail);
+  if (email && assigned.has(email)) return true;
+  const oid = normalizeEntraObjectId(identity.entraObjectId);
+  if (oid && assigned.has(oid)) return true;
   return false;
 }

@@ -3,6 +3,7 @@ export interface FrontendRuntimeConfig {
   cognitoDomain: string;
   cognitoClientId: string;
   cognitoRedirectUri: string;
+  cognitoIdentityProvider: string;
   apiBaseUrl: string;
 }
 
@@ -20,6 +21,9 @@ function getBuildTimeConfig(): FrontendRuntimeConfig {
     cognitoClientId: (import.meta.env.VITE_COGNITO_CLIENT_ID ?? '').trim(),
     cognitoRedirectUri: (
       import.meta.env.VITE_COGNITO_REDIRECT_URI ?? `${defaultOrigin}/auth/callback`
+    ).trim(),
+    cognitoIdentityProvider: (
+      import.meta.env.VITE_COGNITO_IDENTITY_PROVIDER ?? 'MicrosoftEntraID'
     ).trim(),
     apiBaseUrl: (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, ''),
   };
@@ -54,6 +58,11 @@ export async function loadFrontendRuntimeConfig(): Promise<FrontendRuntimeConfig
         cognitoDomain: (runtime.cognitoDomain ?? base.cognitoDomain).trim(),
         cognitoClientId: (runtime.cognitoClientId ?? base.cognitoClientId).trim(),
         cognitoRedirectUri: (runtime.cognitoRedirectUri ?? base.cognitoRedirectUri).trim(),
+        cognitoIdentityProvider: (
+          runtime.cognitoIdentityProvider !== undefined
+            ? runtime.cognitoIdentityProvider
+            : base.cognitoIdentityProvider
+        ).trim(),
         apiBaseUrl: (runtime.apiBaseUrl ?? base.apiBaseUrl).trim().replace(/\/+$/, ''),
       };
     }

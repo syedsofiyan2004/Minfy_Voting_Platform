@@ -244,7 +244,7 @@ export class MemoryRepository implements Repository {
       employeeRecordId: input.employeeRecordId,
       identityKey: input.identityKey,
       identityKeys: allKeys,
-      votedAt: input.ballot.submittedAt,
+      votedAt: input.nowIso,
     };
 
     // Atomic commit: canonical participation + all corporate identity locks + separate anonymous ballot + counter

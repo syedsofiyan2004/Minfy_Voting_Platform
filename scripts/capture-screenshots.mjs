@@ -10,7 +10,9 @@
 // Override with BROWSER_CHANNEL=chrome|msedge or BROWSER_PATH=<executable>.
 // Only fictional seed data is used. Never point this at a real environment.
 import { chromium } from 'playwright-core';
+import { spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -19,13 +21,19 @@ const OUT = join(ROOT, 'docs', 'screenshots');
 const APP = process.env.APP_URL ?? 'http://localhost:5173';
 const API = process.env.API_URL ?? 'http://localhost:3001';
 
+const cliArgs = new Set(process.argv.slice(2));
+const skipScreenshots = cliArgs.has('--no-screenshots') || cliArgs.has('--check-only');
+const manageServers = cliArgs.has('--with-servers');
+
 for (const url of [APP, API]) {
   if (!/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(url)) {
     throw new Error(`Refusing to run against non-local URL: ${url}`);
   }
 }
 
-mkdirSync(OUT, { recursive: true });
+if (!skipScreenshots) {
+  mkdirSync(OUT, { recursive: true });
+}
 
 const failures = [];
 const notes = [];
@@ -45,8 +53,72 @@ const apiGet = async (path, persona = 'handler-1') => {
 
 async function launch() {
   const executablePath = process.env.BROWSER_PATH;
-  const channel = process.env.BROWSER_CHANNEL ?? 'msedge';
-  return chromium.launch(executablePath ? { executablePath } : { channel });
+  if (executablePath) {
+    return chromium.launch({ executablePath });
+  }
+  const channel = process.env.BROWSER_CHANNEL;
+  if (channel) {
+    return chromium.launch(channel === 'chromium' ? {} : { channel });
+  }
+  if (process.env.CI === 'true') {
+    return chromium.launch();
+  }
+  return chromium.launch({ channel: 'msedge' });
+}
+
+function resolveBin(pkgDir, pkgName, binName) {
+  const req = createRequire(join(pkgDir, 'package.json'));
+  const pkgJsonPath = req.resolve(`${pkgName}/package.json`);
+  const pkg = req(pkgJsonPath);
+  const binRel = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin[binName];
+  return join(dirname(pkgJsonPath), binRel);
+}
+
+async function waitForUrl(url, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return;
+    } catch {
+      /* still starting */
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(`Timed out waiting for local server at ${url}`);
+}
+
+async function startLocalServers() {
+  const backendDir = join(ROOT, 'packages', 'backend');
+  const frontendDir = join(ROOT, 'packages', 'frontend');
+  const children = [
+    spawn(process.execPath, [resolveBin(backendDir, 'tsx', 'tsx'), 'src/dev-server.ts'], {
+      cwd: backendDir,
+      stdio: 'ignore',
+      env: { ...process.env, APP_ENV: 'development', AUTH_MODE: 'dev', MESSAGING_MODE: 'fake' },
+    }),
+    spawn(process.execPath, [resolveBin(frontendDir, 'vite', 'vite'), '--port', '5173', '--strictPort'], {
+      cwd: frontendDir,
+      stdio: 'ignore',
+      env: process.env,
+    }),
+  ];
+
+  const stop = () => {
+    for (const child of children) {
+      if (!child.killed) {
+        child.kill();
+      }
+    }
+  };
+
+  try {
+    await Promise.all([waitForUrl(`${API}/api/health`), waitForUrl(`${APP}/`)]);
+    return stop;
+  } catch (err) {
+    stop();
+    throw err;
+  }
 }
 
 async function newContext(browser, kind, persona) {
@@ -73,6 +145,7 @@ async function newContext(browser, kind, persona) {
 }
 
 async function shot(page, name, { fullPage = false } = {}) {
+  if (skipScreenshots) return;
   await page.waitForTimeout(250);
   if (fullPage) {
     // Grow the viewport instead of using Playwright's stitched full-page capture, which repeats
@@ -181,28 +254,33 @@ async function auditMobile(page, label) {
 }
 
 async function main() {
-  const events = (await apiGet('/api/events')).events;
-  const townHall = events.find((e) => e.title === 'Annual Town Hall');
-  if (!townHall) throw new Error('Seed data not found. Restart the dev servers to re-seed.');
-  const polls = (await apiGet(`/api/events/${townHall.id}/polls`)).polls;
-  const eoy = polls.find((p) => p.title === 'Employee of the Year');
-  if (!eoy) throw new Error('Seed poll not found.');
-
-  const browser = await launch();
+  const stopServers = manageServers ? await startLocalServers() : undefined;
   try {
-    await journeys(browser, { townHall, eoy });
-  } catch (err) {
+    const events = (await apiGet('/api/events')).events;
+    const townHall = events.find((e) => e.title === 'Annual Town Hall');
+    if (!townHall) throw new Error('Seed data not found. Restart the dev servers to re-seed.');
+    const polls = (await apiGet(`/api/events/${townHall.id}/polls`)).polls;
+    const eoy = polls.find((p) => p.title === 'Employee of the Year');
+    if (!eoy) throw new Error('Seed poll not found.');
+
+    const browser = await launch();
     try {
-      const { tmpdir } = await import('node:os');
-      const file = join(tmpdir(), 'eventvote-capture-failure.png');
-      await globalThis.__page?.screenshot({ path: file });
-      console.error('Failure screenshot:', file);
-    } catch {
-      /* page already closed */
+      await journeys(browser, { townHall, eoy });
+    } catch (err) {
+      try {
+        const { tmpdir } = await import('node:os');
+        const file = join(tmpdir(), 'eventvote-capture-failure.png');
+        await globalThis.__page?.screenshot({ path: file });
+        console.error('Failure screenshot:', file);
+      } catch {
+        /* page already closed */
+      }
+      throw err;
+    } finally {
+      await browser.close();
     }
-    throw err;
   } finally {
-    await browser.close();
+    stopServers?.();
   }
 
   console.log('\n' + notes.join('\n'));

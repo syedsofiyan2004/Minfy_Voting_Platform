@@ -89,10 +89,12 @@ The dev backend is in-memory, so the run changes the seed data. Restart `npm run
 ## Verification Commands & Latest Results
 
 ```bash
+npm audit
 npm run build
 npm run typecheck
 npm run lint
 npm run test
+npm run test:e2e        # starts local servers & runs all 41 browser journey/a11y checks without writing PNGs
 npm run teams:validate
 npm run deploy:staging:dry-run
 npm run cdk:synth
@@ -182,13 +184,97 @@ The automated walkthrough (Microsoft Edge, desktop 1440 px and phone 390 px) dri
 - **Not covered by this phase**: live Cognito/Entra sign-in screens, real WhatsApp/Teams delivery, and any change to the production infrastructure (see below).
 - **Possible follow-ups**: drag-and-drop option ordering, dark mode, localisation of dates and copy, and an axe-style check in CI once a licence decision is made.
 
-## Remaining Prerequisites for Next Iteration / Live Staging Rollout
+## Phase 5: AWS Staging Readiness & Security Hardening (completed)
 
-Live integrations (`Cognito + Microsoft Entra ID OIDC`, `Meta WhatsApp Cloud API`, and `Microsoft Teams proactive app`) are implemented behind provider adapters, CDK constructs, and packaging scripts, **not yet verified against live corporate credentials**. Before live staging or production deployment:
+### Completed changes
 
-1. Bootstrap the target AWS staging account/region (`npx cdk bootstrap`), export non-secret parameters from `deploy/staging.env.example`, and run `npm run deploy:staging`.
-2. Configure Microsoft Entra ID OIDC app registration (redirect URI `<CloudFrontUrl>/auth/callback`) and populate the Secrets Manager `EntraOidcSecretArn`, `WhatsAppSecretArn`, and `TeamsSecretArn` values out-of-band.
-3. Assign event handlers to the Cognito `event-handlers` group and confirm Entra `email`, `oid`, and `employeeid` claim mapping against a real sign-in.
-4. Register the `WhatsAppWebhookUrl` output with Meta WhatsApp Cloud API, obtain template approval for `WHATSAPP_TEMPLATE_NAME`, and record recipient opt-in consent.
-5. Package the Teams app (`npm run teams:package`), upload `teams/dist/eventvote-teams-app.zip` to the Microsoft Teams Admin Center, grant admin consent for the Graph application permissions in `teams/entra-permissions.json`, install the app for target employees, and set `TEAMS_APP_INSTALLED=true`.
-6. Optionally attach a custom domain + ACM certificate to CloudFront (which also activates TLS 1.2+ custom security policy in place of the default CloudFront certificate).
+- **Dependency vulnerability remediation (`npm audit` = 0 vulnerabilities)**:
+  - Upgraded `zod` (`^4.6.7`, MIT) in `@eventvote/shared` and `@eventvote/backend` to remediate GHSA-mrhx-c7xc-m3w5 (high severity memory exhaustion on oversized constrained collections).
+  - Upgraded `vitest` (`^5.1.2`, MIT) in the root workspace and `vite` (`^6.4.6`, MIT) in `@eventvote/frontend` to remediate the `tinypool` / `@vitest/mocker` / `vitest` advisories (2 critical, 1 moderate).
+- **Microsoft Entra ID federation redirect URIs, secret provisioning, and identity claim mapping**:
+  - Corrected the Entra ID OIDC App Registration Web Redirect URI to `https://<CognitoDomain>/oauth2/idpresponse` and exported it directly as `EntraOidcRedirectUri` alongside `CognitoCallbackUrl` (`<CloudFrontUrl>/auth/callback`) from `EventVotingStack`.
+  - Added `ENTRA_OIDC_SECRET_ARN` (`entraOidcSecretArn`) support in `packages/infra` and `deploy/staging.env.example` so live staging deployments import a pre-provisioned AWS Secrets Manager secret rather than wiring Cognito to an auto-generated placeholder secret. Half-configured Entra parameters (`ENTRA_TENANT_ID` without `ENTRA_CLIENT_ID` or vice versa) now fail closed at synth/deploy time.
+  - Added `cognitoIdentityProvider` to `FrontendRuntimeConfig` (`/config.json`) so the SPA only passes `identity_provider=MicrosoftEntraID` when Entra federation is actually enabled on the stack.
+  - Hardened `verifyCognitoToken` and `mapCognitoClaimsToIdentity` (`packages/backend/src/auth/cognito.ts`) to require Cognito ID tokens (`token_use === 'id'`), normalize `email` / `preferred_username` / `upn`, `custom:entra_oid` / `oid`, and `custom:employee_id` / `employeeid`, and map `cognito:groups` (`event-handlers`, `event-admins`).
+- **Employee identity matching, handler permissions, and ballot privacy**:
+  - Hardened `matchEmployeeIdentity` (`packages/shared/src/voting-rules.ts`) with case-insensitive Entra OID normalization and identity-conflict guards so a token carrying an Entra OID (or employee ID) that contradicts a roster row's bound Entra OID / employee ID will not match even if an email collides.
+  - Added duplicate `entraObjectId` detection in both CSV import preview (`packages/shared/src/csv.ts`) and `EmployeeService`.
+  - Fixed case-insensitive handler assignment matching in `canHandlerAccessEvent` across Cognito `subject`, `corporateEmail`, and `entraObjectId`.
+  - Decoupled anonymous ballot timestamps from voter participation timestamps by coarsening `AnonymousBallot.submittedAt` to the UTC minute (`YYYY-MM-DDTHH:MM:00.000Z`) while keeping `VoterParticipation.votedAt` exact, eliminating millisecond timestamp correlation in DynamoDB.
+- **Staging configuration, IAM least privilege, and deployment hardening**:
+  - Scoped `apiFn`'s `iam:PassRole` policy with `Condition: { StringEquals: { 'iam:PassedToService': 'scheduler.amazonaws.com' } }`.
+  - Fixed `/api/me` `whatsappConfigured` detection so it recognizes `WHATSAPP_SECRET_ARN` (since `phoneNumberId` lives inside `WhatsAppCloudSecret`).
+  - Updated `scripts/deploy-staging.mjs` to validate `ENTRA_OIDC_SECRET_ARN` when Entra federation is enabled, upload root static assets (such as `favicon.svg`) alongside `assets/`, `index.html`, and `/config.json`, and print `EntraOidcRedirectUri` and `CognitoCallbackUrl` post-deploy.
+- **WhatsApp & Teams failure handling**:
+  - Hardened `WhatsAppCloudAdapter` and `TeamsProactiveAdapter` to classify invalid/unpopulated JSON secrets as non-retryable `failed` (avoiding wasted SQS retries), catch network/timeout errors as retryable `failed`, and invalidate cached secrets/tokens on `401`/`403` so rotated credentials recover cleanly.
+  - Wrapped `adapter.send` inside `NotificationProcessor.processEnvelope` so unexpected adapter exceptions always transition jobs from `sending` to `failed` and return `retryable: true` instead of stranding jobs in `sending`.
+- **Frontend route-based code splitting & CI browser journey automation**:
+  - Converted all route pages in `packages/frontend/src/App.tsx` to `React.lazy` + `Suspense`. The initial JS bundle dropped from `556.70 kB` (`169.63 kB` gzip, with Vite size warning) to `311.90 kB` (`99.41 kB` gzip, zero warnings), and `/vote/:pollId` loads a dedicated `7.21 kB` `VotePage` chunk without downloading handler portal code.
+  - Added `--no-screenshots` and `--with-servers` modes to `scripts/capture-screenshots.mjs` (`npm run test:e2e`) and added a `browser-journeys` job to `.github/workflows/ci.yml` that installs Playwright Chromium and runs all 41 journey, mobile layout, tap-target, and accessibility checks automatically on every push/PR.
+
+### Verification results (Phase 5)
+
+| Check | Result |
+|---|---|
+| `npm audit` | **0 vulnerabilities** |
+| `npm run build` | passed (core frontend bundle `311.90 kB` / `99.41 kB` gzip; `VotePage` `7.21 kB`; 0 Vite size warnings; 3 Lambda bundles) |
+| `npm run typecheck` | passed (all 4 workspaces) |
+| `npm run lint` | passed (0 errors, 0 warnings) |
+| `npm run test` | **51 tests in 7 files passed** |
+| `npm run test:e2e` | **41 of 41 browser journey & accessibility checks passed** |
+| `npm run teams:validate` | passed |
+| `npm run deploy:staging:dry-run` | passed (staging CDK synth only; nothing deployed) |
+| `npm run cdk:synth` | passed (production CDK synth only; nothing deployed) |
+
+## AWS Staging Deployment Instructions, External Configuration & Rollback
+
+> **Live integration verification status:** `Cognito + Microsoft Entra ID OIDC`, `Meta WhatsApp Cloud API`, and `Microsoft Teams proactive app` are implemented behind provider adapters, CDK constructs, and packaging scripts, **not yet verified against live corporate credentials or a live AWS staging account**. Complete the steps below and run live smoke tests before opening staging to users.
+
+### 1. Pre-deployment external configuration
+
+1. **AWS account bootstrap**: Run `npx cdk bootstrap aws://<AWS_STAGING_ACCOUNT_ID>/<REGION>` in the target staging account/region.
+2. **Pre-provision Entra OIDC client secret in AWS Secrets Manager** (before deploying with Entra enabled):
+   - Create a secret in AWS Secrets Manager in the target staging region containing the raw Entra ID App Registration client secret string (no JSON wrapper).
+   - Export its full ARN as `ENTRA_OIDC_SECRET_ARN`.
+3. **Configure Microsoft Entra ID App Registration**:
+   - Register the Cognito OIDC callback as the **Web Redirect URI**:
+     `https://<COGNITO_DOMAIN_PREFIX>.auth.<REGION>.amazoncognito.com/oauth2/idpresponse`
+     (also printed as `EntraOidcRedirectUri` after deploy; do **not** register `<CloudFrontUrl>/auth/callback` in Entra ID — that URL belongs to the Cognito App Client).
+   - Enable ID token issuance and configure optional/mapped claims so the ID token includes `email` (or `preferred_username`/`upn`), `oid`, and `employeeid` (via Entra ID Token Configuration / Enterprise Application Attributes & Claims).
+4. **Export staging parameters**: Copy values from `deploy/staging.env.example` into your shell environment (`STAGE`, `STACK_NAME`, `CDK_DEFAULT_ACCOUNT`, `CDK_DEFAULT_REGION`, `COGNITO_DOMAIN_PREFIX`, `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_OIDC_SECRET_ARN`, `WHATSAPP_TEMPLATE_NAME`, `TEAMS_APP_INSTALLED`, `TEAMS_APP_ID`, optional `PUBLIC_APP_URL`). Never commit secrets.
+
+### 2. Deploy to AWS staging
+
+```bash
+npm run deploy:staging:dry-run   # verifies build + CloudFormation synthesis
+npm run deploy:staging           # deploys CDK stack, uploads S3 assets + /config.json, invalidates CloudFront, checks /api/health
+```
+
+### 3. Post-deployment external configuration
+
+1. **Cognito handler access & SSO smoke test**:
+   - Add authorized staging event handlers to the Cognito `event-handlers` group (and platform admins to `event-admins`).
+   - Sign in at `<CloudFrontUrl>/events` and verify `GET /api/me` returns the expected `corporateEmail`, `entraObjectId`, `employeeId`, and `role`.
+   - Test `/vote/:pollId` as a non-handler employee and confirm `/events` is blocked (`403`).
+2. **Meta WhatsApp Cloud API** (optional until enabled):
+   - Populate `WhatsAppSecretArn` out-of-band with JSON: `{"accessToken":"...","phoneNumberId":"...","appSecret":"...","webhookVerifyToken":"..."}`.
+   - Register the `WhatsAppWebhookUrl` output (`<ApiEndpoint>/api/webhooks/whatsapp`) in Meta Developers with the same verify token and subscribe to message `statuses`.
+   - Obtain Meta template approval for `WHATSAPP_TEMPLATE_NAME` (`event_poll_invite`, 4 body text parameters: event title, poll title, vote URL, poll deadline) and record explicit recipient `whatsappOptIn` consent.
+3. **Microsoft Teams proactive notifications** (optional until enabled):
+   - Populate `TeamsSecretArn` out-of-band with JSON: `{"clientId":"...","clientSecret":"...","tenantId":"...","teamsAppId":"..."}`.
+   - Package the Teams app: `TEAMS_APP_ID=<UUID> TEAMS_ENTRA_CLIENT_ID=<UUID> PUBLIC_APP_URL=<CloudFrontUrl> npm run teams:package`.
+   - Upload `teams/dist/eventvote-teams-app.zip` to the Microsoft Teams Admin Center, grant tenant admin consent for the Microsoft Graph Application permissions in `teams/entra-permissions.json` (`TeamsActivity.Send`, `TeamsAppInstallation.ReadForUser.All`, `User.Read.All`), install the app for target employees, then redeploy with `TEAMS_APP_INSTALLED=true`.
+4. **Custom HTTPS domain (optional)**: Attach a custom domain + ACM certificate (in `us-east-1`) to CloudFront and set `PUBLIC_APP_URL`.
+
+### 4. Rollback procedures
+
+- **Frontend rollback (fast, zero-downtime)**: `FrontendBucket` has S3 versioning enabled. Restore the previous object versions of `index.html` and `config.json` in S3 (hashed `/assets/*` files from prior builds remain versioned) and run `aws cloudfront create-invalidation --distribution-id <CloudFrontDistributionId> --paths /index.html /config.json`.
+- **Backend / Infrastructure rollback**: Check out the last known good Git commit and re-run `npm run deploy:staging` (CloudFormation automatically rolls back failed stack updates; stateful resources — DynamoDB, S3, Cognito User Pool, Secrets Manager, CloudWatch Logs — have `RemovalPolicy.RETAIN` to prevent accidental data loss).
+- **Messaging kill-switch**: To immediately halt outbound Teams notifications without rolling back the app, redeploy with `TEAMS_APP_INSTALLED=false`; for WhatsApp, rotate or clear the token in `WhatsAppSecretArn` (cache expires within 5 minutes, or immediately on `401`/`403`).
+- **Database recovery**: `EventVotingTable` has DynamoDB Point-in-Time Recovery (PITR) enabled for restoring to a prior timestamp into a new table if needed.
+
+### Remaining tasks
+
+- **Live staging verification**: Execute the staging deployment and verify live Entra ID OIDC login/claim mapping, real WhatsApp Cloud API delivery + webhook status updates, and real Microsoft Teams activity feed notifications with corporate credentials.
+- **Manual accessibility & physical device pass**: Screen-reader walkthrough (NVDA and VoiceOver), keyboard-only pass, 200% zoom, measured colour-contrast review (or IT Security-approved `axe-core` run), and physical iOS Safari / Android Chrome testing.
+- **Design review**: Confirm visual fidelity against `ui-references/`.

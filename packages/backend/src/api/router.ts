@@ -175,9 +175,7 @@ export async function handleApiRequest(
             authMode: container.config.authMode,
             messagingMode: container.config.messagingMode,
             whatsappConfigured: Boolean(
-              container.config.messagingMode === 'live' &&
-                container.config.whatsappSecretArn &&
-                container.config.whatsappPhoneNumberId
+              container.config.messagingMode === 'live' && container.config.whatsappSecretArn
             ),
             whatsappTemplateName: container.config.whatsappTemplateName,
             teamsAppInstalled: container.config.teamsAppInstalled,

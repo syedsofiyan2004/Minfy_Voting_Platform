@@ -54,6 +54,12 @@ if (dryRun) {
 } else {
   assertNonPlaceholder('CDK_DEFAULT_ACCOUNT', deployEnv.CDK_DEFAULT_ACCOUNT);
   assertNonPlaceholder('COGNITO_DOMAIN_PREFIX', deployEnv.COGNITO_DOMAIN_PREFIX);
+  const hasAnyEntra = Boolean(deployEnv.ENTRA_TENANT_ID || deployEnv.ENTRA_CLIENT_ID || deployEnv.ENTRA_OIDC_SECRET_ARN);
+  if (hasAnyEntra) {
+    assertNonPlaceholder('ENTRA_TENANT_ID', deployEnv.ENTRA_TENANT_ID);
+    assertNonPlaceholder('ENTRA_CLIENT_ID', deployEnv.ENTRA_CLIENT_ID);
+    assertNonPlaceholder('ENTRA_OIDC_SECRET_ARN', deployEnv.ENTRA_OIDC_SECRET_ARN);
+  }
 }
 
 // Step 1: Build shared, backend (+ esbuild Lambda bundles), frontend, and infra
@@ -93,7 +99,22 @@ try {
     throw new Error('Missing required CDK outputs (FrontendBucketName, CloudFrontDistributionId, FrontendRuntimeConfig, CloudFrontUrl).');
   }
 
-  // Step 4: Upload hashed frontend assets with long-lived immutable cache headers
+  // Step 4: Upload root static files (e.g. favicon.svg) excluding index.html, config.json, and assets/
+  for (const entry of fs.readdirSync(frontendDistDir, { withFileTypes: true })) {
+    if (!entry.isFile() || entry.name === 'index.html' || entry.name === 'config.json') continue;
+    run(awsBin, [
+      's3',
+      'cp',
+      path.join(frontendDistDir, entry.name),
+      `s3://${bucketName}/${entry.name}`,
+      '--cache-control',
+      'public,max-age=86400',
+      '--region',
+      region,
+    ]);
+  }
+
+  // Upload hashed frontend assets with long-lived immutable cache headers
   const assetsDir = path.join(frontendDistDir, 'assets');
   if (fs.existsSync(assetsDir)) {
     run(awsBin, [
@@ -167,11 +188,13 @@ try {
   console.log('[deploy-staging] Health check passed:', JSON.stringify(healthBody));
 
   console.log('\n[deploy-staging] Staging deployment complete.');
-  console.log(`  App URL:             ${cloudFrontUrl}`);
-  console.log(`  WhatsApp Webhook:    ${outputs.WhatsAppWebhookUrl}`);
-  console.log(`  Entra Secret ARN:    ${outputs.EntraOidcSecretArn}`);
-  console.log(`  WhatsApp Secret ARN: ${outputs.WhatsAppSecretArn}`);
-  console.log(`  Teams Secret ARN:    ${outputs.TeamsSecretArn}`);
+  console.log(`  App URL:                ${cloudFrontUrl}`);
+  console.log(`  Cognito Callback URL:   ${outputs.CognitoCallbackUrl ?? `${cloudFrontUrl}/auth/callback`}`);
+  console.log(`  Entra Redirect URI:     ${outputs.EntraOidcRedirectUri}`);
+  console.log(`  WhatsApp Webhook:       ${outputs.WhatsAppWebhookUrl}`);
+  console.log(`  Entra Secret ARN:       ${outputs.EntraOidcSecretArn}`);
+  console.log(`  WhatsApp Secret ARN:    ${outputs.WhatsAppSecretArn}`);
+  console.log(`  Teams Secret ARN:       ${outputs.TeamsSecretArn}`);
 } finally {
   fs.rmSync(outputsFile, { force: true });
 }

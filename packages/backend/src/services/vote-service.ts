@@ -184,6 +184,11 @@ export class VoteService {
     }
 
     const submittedAt = now.toISOString();
+    // Coarsen the anonymous ballot timestamp to the UTC minute so exact millisecond timestamps
+    // cannot correlate anonymous BALLOT# records with VOTER# participation records in storage.
+    const coarsenedBallotTimestamp = new Date(
+      Math.floor(now.getTime() / 60_000) * 60_000
+    ).toISOString();
 
     // Anonymous ballot strictly excludes ALL voter identity fields
     const ballot: AnonymousBallot = {
@@ -195,7 +200,7 @@ export class VoteService {
         selectedOptionIds: [...ans.selectedOptionIds],
         nominationNote: ans.nominationNote?.trim() ? ans.nominationNote.trim() : undefined,
       })),
-      submittedAt,
+      submittedAt: coarsenedBallotTimestamp,
     };
 
     const participation = await this.repo.submitBallotAtomic({

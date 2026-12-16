@@ -44,7 +44,20 @@ export class WhatsAppCloudAdapter implements ChannelAdapter {
       };
     }
 
-    const secret = await this.loadSecret();
+    let secret: WhatsAppSecretPayload;
+    try {
+      secret = await this.loadSecret();
+    } catch (err) {
+      const isParseError = err instanceof SyntaxError;
+      return {
+        status: 'failed',
+        reason: isParseError
+          ? 'WhatsApp Cloud API secret is not valid JSON. Populate the Secrets Manager secret out-of-band.'
+          : 'Failed to load WhatsApp Cloud API secret from Secrets Manager.',
+        retryable: !isParseError,
+      };
+    }
+
     const phoneNumberId = secret.phoneNumberId ?? this.config.whatsappPhoneNumberId;
     if (!phoneNumberId || !secret.accessToken) {
       return {
@@ -76,14 +89,34 @@ export class WhatsAppCloudAdapter implements ChannelAdapter {
       },
     };
 
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secret.accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    });
+    let response: Response;
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secret.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch {
+      return {
+        status: 'failed',
+        reason: 'WhatsApp Cloud API network error or timeout.',
+        retryable: true,
+      };
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      // Drop cached secret so rotated tokens in Secrets Manager are picked up on next attempt
+      this.cachedSecret = undefined;
+      return {
+        status: 'failed',
+        reason: `WhatsApp Cloud API authentication failed (${response.status})`,
+        retryable: false,
+      };
+    }
 
     if (response.status === 429 || response.status >= 500) {
       return {

@@ -80,7 +80,20 @@ export class TeamsProactiveAdapter implements ChannelAdapter {
       };
     }
 
-    const secret = await this.loadSecret();
+    let secret: TeamsSecretPayload;
+    try {
+      secret = await this.loadSecret();
+    } catch (err) {
+      const isParseError = err instanceof SyntaxError;
+      return {
+        status: 'failed',
+        reason: isParseError
+          ? 'Teams proactive notification secret is not valid JSON. Populate the Secrets Manager secret out-of-band.'
+          : 'Failed to load Teams proactive notification secret from Secrets Manager.',
+        retryable: !isParseError,
+      };
+    }
+
     const tenantId = secret.tenantId ?? this.config.teamsTenantId;
     const teamsAppId = secret.teamsAppId ?? this.config.teamsAppId;
     if (!secret.clientId || !secret.clientSecret || !tenantId || !teamsAppId) {
@@ -147,35 +160,53 @@ export class TeamsProactiveAdapter implements ChannelAdapter {
     }
 
     // Send Teams activity feed notification via Microsoft Graph using verified Entra OID
-    const notifyRes = await this.fetchImpl(
-      `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(entraObjectId)}/teamwork/sendActivityNotification`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          topic: {
-            source: 'text',
-            value: envelope.eventTitle,
-            webUrl: envelope.voteUrl,
+    let notifyRes: Response;
+    try {
+      notifyRes = await this.fetchImpl(
+        `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(entraObjectId)}/teamwork/sendActivityNotification`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
           },
-          activityType: envelope.kind === 'reminder' ? 'pollReminder' : 'pollPublished',
-          previewText: {
-            content:
-              envelope.kind === 'reminder'
-                ? `Reminder: Vote in "${envelope.pollTitle}" before ${envelope.pollDeadline}`
-                : `New poll "${envelope.pollTitle}" is open for voting.`,
-          },
-          templateParameters: [
-            { name: 'pollTitle', value: envelope.pollTitle },
-            { name: 'voteUrl', value: envelope.voteUrl },
-            { name: 'teamsAppId', value: teamsAppId },
-          ],
-        }),
-      }
-    );
+          body: JSON.stringify({
+            topic: {
+              source: 'text',
+              value: envelope.eventTitle,
+              webUrl: envelope.voteUrl,
+            },
+            activityType: envelope.kind === 'reminder' ? 'pollReminder' : 'pollPublished',
+            previewText: {
+              content:
+                envelope.kind === 'reminder'
+                  ? `Reminder: Vote in "${envelope.pollTitle}" before ${envelope.pollDeadline}`
+                  : `New poll "${envelope.pollTitle}" is open for voting.`,
+            },
+            templateParameters: [
+              { name: 'pollTitle', value: envelope.pollTitle },
+              { name: 'voteUrl', value: envelope.voteUrl },
+              { name: 'teamsAppId', value: teamsAppId },
+            ],
+          }),
+        }
+      );
+    } catch {
+      return {
+        status: 'failed',
+        reason: 'Teams Graph network error or timeout while sending activity notification.',
+        retryable: true,
+      };
+    }
+
+    if (notifyRes.status === 401) {
+      this.cachedToken = undefined;
+      return {
+        status: 'failed',
+        reason: 'Teams Graph token was rejected (401); retrying with a fresh token.',
+        retryable: true,
+      };
+    }
 
     if (notifyRes.status === 429 || notifyRes.status >= 500) {
       return {
@@ -208,19 +239,31 @@ export class TeamsProactiveAdapter implements ChannelAdapter {
       return { accessToken: this.cachedToken.accessToken };
     }
 
-    const tokenRes = await this.fetchImpl(
-      `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          grant_type: 'client_credentials',
-          client_id: clientId,
-          client_secret: clientSecret,
-          scope: 'https://graph.microsoft.com/.default',
-        }),
-      }
-    );
+    let tokenRes: Response;
+    try {
+      tokenRes = await this.fetchImpl(
+        `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'client_credentials',
+            client_id: clientId,
+            client_secret: clientSecret,
+            scope: 'https://graph.microsoft.com/.default',
+          }),
+        }
+      );
+    } catch {
+      return {
+        errorReason: 'Network error while acquiring Teams Graph token.',
+        retryable: true,
+      };
+    }
+
+    if (tokenRes.status === 401) {
+      this.cachedSecret = undefined;
+    }
 
     if (!tokenRes.ok) {
       return {

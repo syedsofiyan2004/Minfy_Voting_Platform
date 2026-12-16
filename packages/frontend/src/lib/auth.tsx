@@ -210,8 +210,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         code_challenge: challenge,
         state,
         nonce,
-        identity_provider: 'MicrosoftEntraID',
       });
+      if (cfg.cognitoIdentityProvider) {
+        params.set('identity_provider', cfg.cognitoIdentityProvider);
+      }
 
       window.location.assign(
         `https://${cfg.cognitoDomain}/oauth2/authorize?${params.toString()}`

@@ -1,6 +1,6 @@
 import * as cdk from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
-import { describe, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { EventVotingStack } from './event-voting-stack.js';
 
 describe('EventVotingStack CDK synthesis', () => {
@@ -96,14 +96,60 @@ describe('EventVotingStack CDK synthesis', () => {
       },
     });
 
-    // Frontend runtime config, Cognito domain, CloudFront ID & Secrets Manager outputs
+    // Frontend runtime config, Cognito domain, Entra redirect URI, CloudFront ID & Secrets Manager outputs
     template.hasOutput('Stage', {});
     template.hasOutput('CloudFrontDistributionId', {});
     template.hasOutput('CognitoDomain', {});
+    template.hasOutput('EntraOidcRedirectUri', {
+      Value: 'https://eventvote-test-auth.auth.ap-south-1.amazoncognito.com/oauth2/idpresponse',
+    });
+    template.hasOutput('CognitoCallbackUrl', {});
     template.hasOutput('FrontendRuntimeConfig', {});
     template.hasOutput('WhatsAppWebhookUrl', {});
     template.hasOutput('EntraOidcSecretArn', {});
     template.hasOutput('WhatsAppSecretArn', {});
     template.hasOutput('TeamsSecretArn', {});
+
+    // iam:PassRole must be restricted to EventBridge Scheduler service principal
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: 'iam:PassRole',
+            Effect: 'Allow',
+            Condition: {
+              StringEquals: {
+                'iam:PassedToService': 'scheduler.amazonaws.com',
+              },
+            },
+          }),
+        ]),
+      },
+    });
+  });
+
+  it('imports pre-provisioned Entra OIDC secret ARN without creating a placeholder secret and rejects partial Entra config', () => {
+    const app = new cdk.App();
+    const stack = new EventVotingStack(app, 'TestPreProvisionedEntraStack', {
+      stage: 'staging',
+      env: { account: '123456789012', region: 'ap-south-1' },
+      entraTenantId: '11111111-1111-1111-1111-111111111111',
+      entraClientId: '22222222-2222-2222-2222-222222222222',
+      entraOidcSecretArn:
+        'arn:aws:secretsmanager:ap-south-1:123456789012:secret:eventvote/staging/entra-oidc-AbCdEf',
+      cognitoDomainPrefix: 'eventvote-staging-auth',
+    });
+
+    const template = Template.fromStack(stack);
+    // Only WhatsApp + Teams secrets are created by the stack when Entra secret is imported
+    template.resourceCountIs('AWS::SecretsManager::Secret', 2);
+
+    expect(
+      () =>
+        new EventVotingStack(app, 'TestHalfEntraStack', {
+          env: { account: '123456789012', region: 'ap-south-1' },
+          entraTenantId: '11111111-1111-1111-1111-111111111111',
+        })
+    ).toThrow(/Both entraTenantId and entraClientId/);
   });
 });
