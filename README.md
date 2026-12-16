@@ -283,8 +283,16 @@ npm run deploy:staging           # deploys CDK stack, uploads S3 assets + /confi
 - **Dependency security in CI**: new `Dependency Security & Licence Policy` job runs `npm audit --omit=dev --audit-level=low`, `npm audit --audit-level=high`, `npm audit signatures` and `npm run deps:check` on every push, PR and weekly schedule. `.github/dependabot.yml` opens grouped weekly npm and GitHub Actions update PRs.
 - **Staging deployment and UAT checklist**: [`docs/STAGING_RELEASE_CHECKLIST.md`](docs/STAGING_RELEASE_CHECKLIST.md) covers release gates, prerequisites, deployment, smoke tests, 37 UAT cases, the rollback drill and sign-off.
 
+## Phase 7: AWS staging deployment (Cognito-only)
+
+- First staging deployment to `ap-south-1`, without Entra federation and with unpopulated messaging secrets. Results for every row are recorded in [`docs/STAGING_RELEASE_CHECKLIST.md`](docs/STAGING_RELEASE_CHECKLIST.md). Voting security, privacy and the frontend rollback drill passed against the live stack.
+- **Fixed on staging**:
+  - SPA routing now uses a viewer-request CloudFront Function on the static site behavior (`packages/infra/lib/spa-routing.ts`) instead of distribution-wide custom error responses, which had turned `/api/*` 403/404 responses into `200` HTML.
+  - The WhatsApp webhook fails closed (`403` / `503`) instead of returning `500` while its secret is unpopulated.
+- **Non-interactive deploys**: CDK cannot prompt for IAM-change approval without a terminal, so `deploy-staging.mjs` stops in that case. After reviewing `cd packages/infra; npx cdk diff EventVotingPlatformStagingStack`, run `node scripts/deploy-staging.mjs --approve-reviewed-diff`.
+
 ### Remaining tasks
 
-- **Live staging verification**: Execute the staging deployment and verify live Entra ID OIDC login/claim mapping, real WhatsApp Cloud API delivery + webhook status updates, and real Microsoft Teams activity feed notifications with corporate credentials.
+- **Live integration verification**: Entra ID OIDC login and claim mapping, real WhatsApp Cloud API delivery and webhook status updates, and real Microsoft Teams activity feed notifications, using corporate credentials (prerequisites P1 and P5–P11 in the checklist).
 - **Manual accessibility & physical device pass**: Screen-reader walkthrough (NVDA and VoiceOver), keyboard-only pass, 200% zoom, measured colour-contrast review (or IT Security-approved `axe-core` run), and physical iOS Safari / Android Chrome testing.
 - **Design review**: Confirm visual fidelity against `ui-references/`.
