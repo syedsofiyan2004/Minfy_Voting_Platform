@@ -110,7 +110,15 @@ export function extractWhatsAppStatusEvents(payload: unknown): WhatsAppStatusEve
       }
     }
   }
-  return events;
+  return events
+    .map((ev, idx) => ({ ev, idx, ts: ev.timestamp ? Date.parse(ev.timestamp) : Number.NaN }))
+    .sort((a, b) => {
+      if (Number.isFinite(a.ts) && Number.isFinite(b.ts) && a.ts !== b.ts) {
+        return a.ts - b.ts;
+      }
+      return a.idx - b.idx;
+    })
+    .map((item) => item.ev);
 }
 
 export class WhatsAppWebhookSecretProvider {

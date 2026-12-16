@@ -156,7 +156,9 @@ export type NotificationStatus =
   | 'skipped_opt_out'
   | 'skipped_no_teams_consent'
   | 'skipped_missing_entra_oid'
-  | 'skipped_already_voted';
+  | 'skipped_already_voted'
+  | 'skipped_not_eligible'
+  | 'skipped_poll_closed';
 
 export interface NotificationDeliveryRecord {
   id: string;
@@ -169,9 +171,20 @@ export interface NotificationDeliveryRecord {
   status: NotificationStatus;
   attempts: number;
   providerMessageId?: string;
+  /** Provider-reported event timestamp (ISO-8601) used to reject out-of-order status webhooks */
+  providerStatusTimestamp?: string;
   reason?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ChannelDeliverySummary {
+  queued: number;
+  sent: number;
+  delivered: number;
+  read: number;
+  failed: number;
+  skipped: number;
 }
 
 export interface DeliverySummary {
@@ -179,12 +192,12 @@ export interface DeliverySummary {
   queued: number;
   sent: number;
   delivered: number;
+  read: number;
   failed: number;
   skipped: number;
-  byChannel: Record<
-    NotificationChannel,
-    { queued: number; sent: number; delivered: number; failed: number; skipped: number }
-  >;
+  byChannel: Record<NotificationChannel, ChannelDeliverySummary>;
+  byStatus: Partial<Record<NotificationStatus, number>>;
+  skipReasons: Partial<Record<NotificationStatus, number>>;
 }
 
 export interface ScheduledReminderRecord {

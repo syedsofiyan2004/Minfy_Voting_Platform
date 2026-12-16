@@ -23,6 +23,8 @@ const TERMINAL_NOTIFICATION_STATUSES = new Set([
   'skipped_no_teams_consent',
   'skipped_missing_entra_oid',
   'skipped_already_voted',
+  'skipped_not_eligible',
+  'skipped_poll_closed',
 ]);
 
 /**
@@ -193,6 +195,32 @@ export class MemoryRepository implements Repository {
       );
     }
 
+    const identityMatchesExact =
+      emp.updatedAt === input.expectedEmployeeUpdatedAt &&
+      (emp.entraObjectId ?? undefined) === (input.expectedEmployeeIdentity.entraObjectId ?? undefined) &&
+      (emp.corporateEmail ?? undefined) === (input.expectedEmployeeIdentity.corporateEmail ?? undefined) &&
+      (emp.employeeId ?? undefined) === (input.expectedEmployeeIdentity.employeeId ?? undefined);
+
+    if (!identityMatchesExact) {
+      const stillMatchesIdentity =
+        (Boolean(input.expectedEmployeeIdentity.entraObjectId) &&
+          emp.entraObjectId === input.expectedEmployeeIdentity.entraObjectId) ||
+        (Boolean(input.expectedEmployeeIdentity.corporateEmail) &&
+          emp.corporateEmail === input.expectedEmployeeIdentity.corporateEmail) ||
+        (Boolean(input.expectedEmployeeIdentity.employeeId) &&
+          emp.employeeId === input.expectedEmployeeIdentity.employeeId);
+      if (!stillMatchesIdentity) {
+        throw new ForbiddenError(
+          'Your corporate identity is no longer matched on the eligible employee list for this event.',
+          'NOT_ELIGIBLE'
+        );
+      }
+      throw new ConflictError(
+        'The event employee roster was modified while your vote was being submitted. Please retry.',
+        'ROSTER_MODIFIED'
+      );
+    }
+
     let participations = this.participationByPoll.get(input.pollId);
     if (!participations) {
       participations = new Map();
@@ -344,7 +372,7 @@ export class MemoryRepository implements Repository {
     patch: Partial<
       Pick<
         NotificationDeliveryRecord,
-        'status' | 'attempts' | 'providerMessageId' | 'reason' | 'updatedAt'
+        'status' | 'attempts' | 'providerMessageId' | 'providerStatusTimestamp' | 'reason' | 'updatedAt'
       >
     >
   ): Promise<void> {

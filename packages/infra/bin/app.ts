@@ -4,7 +4,14 @@ import { EventVotingStack } from '../lib/event-voting-stack.js';
 
 const app = new cdk.App();
 
-new EventVotingStack(app, 'EventVotingPlatformStack', {
+const rawStage = (process.env.STAGE ?? app.node.tryGetContext('stage') ?? 'production').toLowerCase();
+const stage: 'staging' | 'production' = rawStage === 'staging' ? 'staging' : 'production';
+const stackName =
+  process.env.STACK_NAME ??
+  (stage === 'staging' ? 'EventVotingPlatformStagingStack' : 'EventVotingPlatformStack');
+
+new EventVotingStack(app, stackName, {
+  stage,
   env: {
     account: process.env.CDK_DEFAULT_ACCOUNT,
     region: process.env.CDK_DEFAULT_REGION ?? 'ap-south-1',

@@ -232,7 +232,7 @@ export class NotificationProcessor {
       this.repo.getPoll(fanout.pollId),
     ]);
 
-    if (!event || !poll || poll.status !== 'active' || event.status === 'closed') {
+    if (!event || !poll || poll.status !== 'active' || event.status !== 'active') {
       return { enqueued: 0, deduplicated: 0, hasMore: false };
     }
     if (Date.now() > Date.parse(poll.deadline) || Date.now() > Date.parse(event.closingTime)) {
@@ -359,9 +359,90 @@ export class NotificationProcessor {
       return { retryable: true, skippedDuplicate: true };
     }
 
+    // Revalidate event/poll active status, deadlines, employee eligibility, and latest consent at delivery time
+    const [event, poll, currentEmployee] = await Promise.all([
+      this.repo.getEvent(envelope.eventId),
+      this.repo.getPoll(envelope.pollId),
+      this.repo.getEmployee(envelope.eventId, envelope.employee.id),
+    ]);
+
+    const nowMs = Date.now();
+    if (
+      !event ||
+      !poll ||
+      poll.eventId !== event.id ||
+      event.status !== 'active' ||
+      poll.status !== 'active' ||
+      nowMs > Date.parse(event.closingTime) ||
+      nowMs > Date.parse(poll.deadline)
+    ) {
+      await this.repo.updateNotificationJob(envelope.pollId, envelope.jobId, {
+        status: 'skipped_poll_closed',
+        reason: 'Event or poll is closed or past its deadline at delivery time.',
+        updatedAt: new Date().toISOString(),
+      });
+      safeLog('info', 'notification.processed', {
+        pollId: envelope.pollId,
+        channel: envelope.channel,
+        kind: envelope.kind,
+        status: 'skipped_poll_closed',
+      });
+      return { retryable: false };
+    }
+
+    if (!currentEmployee) {
+      await this.repo.updateNotificationJob(envelope.pollId, envelope.jobId, {
+        status: 'skipped_not_eligible',
+        reason: 'Employee is no longer on the eligible event roster at delivery time.',
+        updatedAt: new Date().toISOString(),
+      });
+      safeLog('info', 'notification.processed', {
+        pollId: envelope.pollId,
+        channel: envelope.channel,
+        kind: envelope.kind,
+        status: 'skipped_not_eligible',
+      });
+      return { retryable: false };
+    }
+
+    if (envelope.channel === 'whatsapp' && !currentEmployee.whatsappOptIn) {
+      await this.repo.updateNotificationJob(envelope.pollId, envelope.jobId, {
+        status: 'skipped_opt_out',
+        reason: 'Recipient has not opted in to WhatsApp notifications at delivery time.',
+        updatedAt: new Date().toISOString(),
+      });
+      safeLog('info', 'notification.processed', {
+        pollId: envelope.pollId,
+        channel: envelope.channel,
+        kind: envelope.kind,
+        status: 'skipped_opt_out',
+      });
+      return { retryable: false };
+    }
+
+    if (envelope.channel === 'teams' && !currentEmployee.teamsAuthorized) {
+      await this.repo.updateNotificationJob(envelope.pollId, envelope.jobId, {
+        status: 'skipped_no_teams_consent',
+        reason: 'Recipient is not authorized for Microsoft Teams notifications at delivery time.',
+        updatedAt: new Date().toISOString(),
+      });
+      safeLog('info', 'notification.processed', {
+        pollId: envelope.pollId,
+        channel: envelope.channel,
+        kind: envelope.kind,
+        status: 'skipped_no_teams_consent',
+      });
+      return { retryable: false };
+    }
+
     // For reminders, re-verify at delivery time across ALL verified corporate identity keys
     if (envelope.kind === 'reminder') {
-      const empKeys = getEmployeeIdentityKeys(envelope.employee);
+      const empKeys = Array.from(
+        new Set([
+          ...getEmployeeIdentityKeys(currentEmployee),
+          ...getEmployeeIdentityKeys(envelope.employee),
+        ])
+      );
       const existingVote = await this.repo.findVoterParticipationByKeys(envelope.pollId, empKeys);
       if (existingVote) {
         await this.repo.updateNotificationJob(envelope.pollId, envelope.jobId, {
@@ -369,12 +450,26 @@ export class NotificationProcessor {
           reason: 'Employee already voted before reminder delivery.',
           updatedAt: new Date().toISOString(),
         });
+        safeLog('info', 'notification.processed', {
+          pollId: envelope.pollId,
+          channel: envelope.channel,
+          kind: envelope.kind,
+          status: 'skipped_already_voted',
+        });
         return { retryable: false };
       }
     }
 
-    const adapter = this.adapters[envelope.channel];
-    const result = await adapter.send(envelope);
+    const freshEnvelope: NotificationEnvelope = {
+      ...envelope,
+      eventTitle: event.title,
+      pollTitle: poll.title,
+      pollDeadline: poll.deadline,
+      employee: currentEmployee,
+    };
+
+    const adapter = this.adapters[freshEnvelope.channel];
+    const result = await adapter.send(freshEnvelope);
 
     await this.repo.updateNotificationJob(envelope.pollId, envelope.jobId, {
       status: result.status,

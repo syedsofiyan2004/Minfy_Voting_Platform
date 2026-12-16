@@ -41,6 +41,8 @@ const TERMINAL_NOTIFICATION_STATUSES = new Set([
   'skipped_no_teams_consent',
   'skipped_missing_entra_oid',
   'skipped_already_voted',
+  'skipped_not_eligible',
+  'skipped_poll_closed',
 ]);
 
 /**
@@ -351,7 +353,7 @@ export class DynamoDbRepository implements Repository {
    * Atomic DynamoDB transaction guaranteeing:
    * 0. Event exists, is active, and closingTime >= nowIso.
    * 1. Poll exists, belongs to event, is active, and deadline >= nowIso (plus atomic submissionCount increment).
-   * 2. Employee roster record still exists for the event.
+   * 2. Employee roster record still exists AND was not concurrently modified (updatedAt and authoritative identity fields match).
    * 3. Canonical VoterParticipation record does not exist.
    * 4..N. One VoterLock per verified corporate identity key (oid/email/empid) does not exist.
    * Last. Anonymous ballot written separately with zero voter PII.
@@ -373,6 +375,29 @@ export class DynamoDbRepository implements Repository {
     const voterRecordIdx = 3;
     const lockStartIdx = 4;
     const lockEndIdx = lockStartIdx + lockKeys.length - 1;
+
+    const empConditions = ['attribute_exists(PK)', 'updatedAt = :empUpdatedAt'];
+    const empValues: Record<string, unknown> = {
+      ':empUpdatedAt': input.expectedEmployeeUpdatedAt,
+    };
+    if (input.expectedEmployeeIdentity.entraObjectId) {
+      empConditions.push('entraObjectId = :empOid');
+      empValues[':empOid'] = input.expectedEmployeeIdentity.entraObjectId;
+    } else {
+      empConditions.push('attribute_not_exists(entraObjectId)');
+    }
+    if (input.expectedEmployeeIdentity.corporateEmail) {
+      empConditions.push('corporateEmail = :empEmail');
+      empValues[':empEmail'] = input.expectedEmployeeIdentity.corporateEmail;
+    } else {
+      empConditions.push('attribute_not_exists(corporateEmail)');
+    }
+    if (input.expectedEmployeeIdentity.employeeId) {
+      empConditions.push('employeeId = :empId');
+      empValues[':empId'] = input.expectedEmployeeIdentity.employeeId;
+    } else {
+      empConditions.push('attribute_not_exists(employeeId)');
+    }
 
     const transactItems: NonNullable<ConstructorParameters<typeof TransactWriteCommand>[0]['TransactItems']> = [
       {
@@ -407,7 +432,8 @@ export class DynamoDbRepository implements Repository {
         ConditionCheck: {
           TableName: this.tableName,
           Key: { PK: `EVENT#${input.eventId}`, SK: `EMP#${input.employeeRecordId}` },
-          ConditionExpression: 'attribute_exists(PK)',
+          ConditionExpression: empConditions.join(' AND '),
+          ExpressionAttributeValues: empValues,
         },
       },
       {
@@ -473,9 +499,29 @@ export class DynamoDbRepository implements Repository {
           throw new ConflictError('You have already submitted a vote for this poll.', 'ALREADY_VOTED');
         }
         if (failedIndices.includes(employeeCheckIdx)) {
-          throw new ForbiddenError(
-            'Your corporate identity is not on the eligible employee list for this event.',
-            'NOT_ELIGIBLE'
+          const currentEmp = await this.getEmployee(input.eventId, input.employeeRecordId);
+          if (!currentEmp) {
+            throw new ForbiddenError(
+              'Your corporate identity is not on the eligible employee list for this event.',
+              'NOT_ELIGIBLE'
+            );
+          }
+          const stillMatchesIdentity =
+            (Boolean(input.expectedEmployeeIdentity.entraObjectId) &&
+              currentEmp.entraObjectId === input.expectedEmployeeIdentity.entraObjectId) ||
+            (Boolean(input.expectedEmployeeIdentity.corporateEmail) &&
+              currentEmp.corporateEmail === input.expectedEmployeeIdentity.corporateEmail) ||
+            (Boolean(input.expectedEmployeeIdentity.employeeId) &&
+              currentEmp.employeeId === input.expectedEmployeeIdentity.employeeId);
+          if (!stillMatchesIdentity) {
+            throw new ForbiddenError(
+              'Your corporate identity is no longer matched on the eligible employee list for this event.',
+              'NOT_ELIGIBLE'
+            );
+          }
+          throw new ConflictError(
+            'The event employee roster was modified while your vote was being submitted. Please retry.',
+            'ROSTER_MODIFIED'
           );
         }
         if (failedIndices.includes(eventCheckIdx)) {
@@ -700,7 +746,7 @@ export class DynamoDbRepository implements Repository {
     patch: Partial<
       Pick<
         NotificationDeliveryRecord,
-        'status' | 'attempts' | 'providerMessageId' | 'reason' | 'updatedAt'
+        'status' | 'attempts' | 'providerMessageId' | 'providerStatusTimestamp' | 'reason' | 'updatedAt'
       >
     >
   ): Promise<void> {

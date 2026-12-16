@@ -1,4 +1,9 @@
 import crypto from 'node:crypto';
+import {
+  CreateTableCommand,
+  DeleteTableCommand,
+  DynamoDBClient,
+} from '@aws-sdk/client-dynamodb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadConfig } from './config.js';
 import { createAppContainer, type AppContainer } from './container.js';
@@ -15,25 +20,77 @@ import type {
 } from './notifications/types.js';
 import type { SQSEvent } from 'aws-lambda';
 
+const EXTERNAL_DYNAMODB_ENDPOINT = process.env.DYNAMODB_LOCAL_ENDPOINT?.trim();
+
 describe('DynamoDB-compatible storage & hardened security integration tests', () => {
-  const ddbServer = new DynamoDbLocalServer();
-  let endpoint = '';
+  const ddbServer = EXTERNAL_DYNAMODB_ENDPOINT ? undefined : new DynamoDbLocalServer();
+  let endpoint = EXTERNAL_DYNAMODB_ENDPOINT ?? '';
+  let adminClient: DynamoDBClient | undefined;
+  const createdTables: string[] = [];
 
   beforeAll(async () => {
-    endpoint = await ddbServer.start();
+    if (ddbServer) {
+      endpoint = await ddbServer.start();
+    } else {
+      adminClient = new DynamoDBClient({
+        region: 'us-east-1',
+        endpoint,
+        credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+      });
+    }
   });
 
   afterAll(async () => {
-    await ddbServer.stop();
+    if (adminClient) {
+      for (const tableName of createdTables) {
+        await adminClient.send(new DeleteTableCommand({ TableName: tableName })).catch(() => undefined);
+      }
+      adminClient.destroy();
+    }
+    if (ddbServer) {
+      await ddbServer.stop();
+    }
   });
 
-  function createDynamoContainer(opts?: {
+  async function ensureRealDynamoTable(tableName: string): Promise<void> {
+    if (!adminClient) return;
+    await adminClient.send(
+      new CreateTableCommand({
+        TableName: tableName,
+        BillingMode: 'PAY_PER_REQUEST',
+        AttributeDefinitions: [
+          { AttributeName: 'PK', AttributeType: 'S' },
+          { AttributeName: 'SK', AttributeType: 'S' },
+          { AttributeName: 'GSI1PK', AttributeType: 'S' },
+          { AttributeName: 'GSI1SK', AttributeType: 'S' },
+        ],
+        KeySchema: [
+          { AttributeName: 'PK', KeyType: 'HASH' },
+          { AttributeName: 'SK', KeyType: 'RANGE' },
+        ],
+        GlobalSecondaryIndexes: [
+          {
+            IndexName: 'GSI1',
+            KeySchema: [
+              { AttributeName: 'GSI1PK', KeyType: 'HASH' },
+              { AttributeName: 'GSI1SK', KeyType: 'RANGE' },
+            ],
+            Projection: { ProjectionType: 'ALL' },
+          },
+        ],
+      })
+    );
+    createdTables.push(tableName);
+  }
+
+  async function createDynamoContainer(opts?: {
     tableName?: string;
     queue?: NotificationQueue;
     whatsappAppSecret?: string;
     whatsappWebhookVerifyToken?: string;
   }) {
     const tableName = opts?.tableName ?? `eventvote-test-${crypto.randomUUID().slice(0, 8)}`;
+    await ensureRealDynamoTable(tableName);
     const config = loadConfig({
       APP_ENV: 'test',
       AUTH_MODE: 'dev',
@@ -99,7 +156,7 @@ describe('DynamoDB-compatible storage & hardened security integration tests', ()
   }
 
   it('enforces atomic DynamoDB transactions for concurrent votes, deadlines, and eligibility', async () => {
-    const { container, repo } = createDynamoContainer();
+    const { container, repo } = await createDynamoContainer();
     const inFuture = new Date(Date.now() + 3600_000).toISOString();
     const pollDeadline = new Date(Date.now() + 1800_000).toISOString();
 
@@ -135,7 +192,14 @@ describe('DynamoDB-compatible storage & hardened security integration tests', ()
         teamsAuthorized: true,
       },
     });
-    const empBId = (empBRes.json.employee as { id: string }).id;
+    const empB = empBRes.json.employee as {
+      id: string;
+      updatedAt: string;
+      corporateEmail: string;
+      employeeId: string;
+      entraObjectId: string;
+    };
+    const empBId = empB.id;
 
     const pollRes = await apiCall(container, 'POST', `/api/events/${eventId}/polls`, {
       user: 'handler-1',
@@ -182,6 +246,12 @@ describe('DynamoDB-compatible storage & hardened security integration tests', ()
         pollId,
         eventId,
         employeeRecordId: empBId,
+        expectedEmployeeUpdatedAt: empB.updatedAt,
+        expectedEmployeeIdentity: {
+          entraObjectId: empB.entraObjectId,
+          corporateEmail: empB.corporateEmail,
+          employeeId: empB.employeeId,
+        },
         identityKey: 'oid:00000000-0000-4000-8000-000000000202',
         identityKeys: ['oid:00000000-0000-4000-8000-000000000202'],
         nowIso: afterDeadline,
@@ -202,6 +272,12 @@ describe('DynamoDB-compatible storage & hardened security integration tests', ()
         pollId,
         eventId,
         employeeRecordId: empBId,
+        expectedEmployeeUpdatedAt: empB.updatedAt,
+        expectedEmployeeIdentity: {
+          entraObjectId: empB.entraObjectId,
+          corporateEmail: empB.corporateEmail,
+          employeeId: empB.employeeId,
+        },
         identityKey: 'oid:00000000-0000-4000-8000-000000000202',
         identityKeys: ['oid:00000000-0000-4000-8000-000000000202'],
         nowIso: new Date().toISOString(),
@@ -224,7 +300,7 @@ describe('DynamoDB-compatible storage & hardened security integration tests', ()
   });
 
   it('preserves participation locks across roster edits and full CSV replacements', async () => {
-    const { container } = createDynamoContainer();
+    const { container } = await createDynamoContainer();
     const inFuture = new Date(Date.now() + 7200_000).toISOString();
 
     const evRes = await apiCall(container, 'POST', '/api/events', {
@@ -322,7 +398,7 @@ describe('DynamoDB-compatible storage & hardened security integration tests', ()
   });
 
   it('prevents ineligible employees from receiving poll questions or nominee details, while showing nominee descriptions to eligible voters', async () => {
-    const { container } = createDynamoContainer();
+    const { container } = await createDynamoContainer();
     const inFuture = new Date(Date.now() + 7200_000).toISOString();
 
     const evRes = await apiCall(container, 'POST', '/api/events', {
@@ -427,7 +503,7 @@ describe('DynamoDB-compatible storage & hardened security integration tests', ()
       },
     };
 
-    const { container, wa } = createDynamoContainer({ queue: spyQueue });
+    const { container, wa } = await createDynamoContainer({ queue: spyQueue });
     const inFuture = new Date(Date.now() + 7200_000).toISOString();
 
     const evRes = await apiCall(container, 'POST', '/api/events', {
@@ -546,7 +622,7 @@ describe('DynamoDB-compatible storage & hardened security integration tests', ()
   it('verifies WhatsApp webhook challenge & HMAC-SHA256 signature and updates delivery status via DynamoDB GSI1', async () => {
     const appSecret = 'test-meta-app-secret-value';
     const verifyToken = 'test-meta-verify-token';
-    const { container, repo } = createDynamoContainer({
+    const { container, repo } = await createDynamoContainer({
       whatsappAppSecret: appSecret,
       whatsappWebhookVerifyToken: verifyToken,
     });
@@ -639,7 +715,7 @@ describe('DynamoDB-compatible storage & hardened security integration tests', ()
   });
 
   it('resolves corporate Entra OID via Microsoft Graph and verifies Teams app installation before sending', async () => {
-    const { config } = createDynamoContainer();
+    const { config } = await createDynamoContainer();
     let resolvedPersisted: string | undefined;
     let appInstalledForUser = true;
 
@@ -727,5 +803,443 @@ describe('DynamoDB-compatible storage & hardened security integration tests', ()
       employee: { ...envelope.employee, entraObjectId: 'resolved-oid-1234' },
     });
     expect(res2.status).toBe('skipped_no_teams_consent');
+  });
+
+  it('revalidates employee eligibility, consent, and poll deadlines before notification delivery', async () => {
+    const capturedMessages: NotificationQueueMessage[] = [];
+    const spyQueue: NotificationQueue = {
+      async enqueue(msg) {
+        capturedMessages.push(msg);
+      },
+      async enqueueBatch(msgs): Promise<BatchEnqueueResult> {
+        capturedMessages.push(...msgs);
+        return { succeeded: msgs.length, failed: [] };
+      },
+    };
+
+    const { container, repo, wa, teams } = await createDynamoContainer({ queue: spyQueue });
+    const inFuture = new Date(Date.now() + 7200_000).toISOString();
+
+    const evRes = await apiCall(container, 'POST', '/api/events', {
+      user: 'handler-1',
+      body: { title: 'Revalidation Event', description: '', eventDate: inFuture, closingTime: inFuture },
+    });
+    const eventId = (evRes.json.event as { id: string }).id;
+    await apiCall(container, 'PATCH', `/api/events/${eventId}`, {
+      user: 'handler-1',
+      body: { status: 'active' },
+    });
+
+    // Add 4 employees initially opted in to both WhatsApp and Teams
+    const empIds: string[] = [];
+    for (let i = 1; i <= 4; i++) {
+      const r = await apiCall(container, 'POST', `/api/events/${eventId}/employees`, {
+        user: 'handler-1',
+        body: {
+          employeeName: `Employee ${i}`,
+          mobileNumber: `+1202555020${i}`,
+          corporateEmail: `reval${i}@example.com`,
+          employeeId: `EMP-R${i}`,
+          entraObjectId: `oid-reval-${i}`,
+          whatsappOptIn: true,
+          teamsAuthorized: true,
+        },
+      });
+      empIds.push((r.json.employee as { id: string }).id);
+    }
+
+    const pollRes = await apiCall(container, 'POST', `/api/events/${eventId}/polls`, {
+      user: 'handler-1',
+      body: {
+        title: 'Revalidation Poll',
+        deadline: inFuture,
+        questions: [
+          {
+            id: 'q1',
+            prompt: 'Approve?',
+            type: 'yes_no',
+            allowNominationNote: false,
+            options: [
+              { id: 'yes', label: 'Yes' },
+              { id: 'no', label: 'No' },
+            ],
+          },
+        ],
+      },
+    });
+    const pollId = (pollRes.json.poll as { id: string }).id;
+
+    // Publish with both WhatsApp & Teams -> enqueues fanout message
+    await apiCall(container, 'POST', `/api/events/${eventId}/polls/${pollId}/publish`, {
+      user: 'handler-1',
+      body: { channels: 'both' },
+    });
+
+    // Process fanout page to generate per-recipient delivery envelopes (8 total: 4 WA + 4 Teams)
+    const fanoutMsg = capturedMessages.shift()!;
+    await container.notificationProcessor.processFanout(
+      fanoutMsg as Extract<NotificationQueueMessage, { messageType: 'fanout' }>,
+      spyQueue
+    );
+    expect(capturedMessages).toHaveLength(8);
+
+    // Mutate state AFTER enqueue and BEFORE worker delivery:
+    // 1) Employee 1 removed from roster
+    await apiCall(container, 'DELETE', `/api/events/${eventId}/employees/${empIds[0]}`, {
+      user: 'handler-1',
+    });
+    // 2) Employee 2 revokes WhatsApp opt-in
+    await apiCall(container, 'PATCH', `/api/events/${eventId}/employees/${empIds[1]}`, {
+      user: 'handler-1',
+      body: { whatsappOptIn: false },
+    });
+    // 3) Employee 3 revokes Teams authorization
+    await apiCall(container, 'PATCH', `/api/events/${eventId}/employees/${empIds[2]}`, {
+      user: 'handler-1',
+      body: { teamsAuthorized: false },
+    });
+
+    // Deliver all messages for Employees 1, 2, 3 (keep Employee 4's messages for after poll close)
+    const emp4Messages: NotificationQueueMessage[] = [];
+    for (const msg of capturedMessages) {
+      if (msg.messageType === 'delivery' && msg.envelope.employee.id === empIds[3]) {
+        emp4Messages.push(msg);
+        continue;
+      }
+      if (msg.messageType === 'delivery') {
+        const res = await container.notificationProcessor.processEnvelope(msg.envelope);
+        expect(res.retryable).toBe(false);
+      }
+    }
+
+    // Close the poll BEFORE Employee 4's queued messages are processed
+    await apiCall(container, 'POST', `/api/events/${eventId}/polls/${pollId}/close`, {
+      user: 'handler-1',
+    });
+    for (const msg of emp4Messages) {
+      if (msg.messageType === 'delivery') {
+        const res = await container.notificationProcessor.processEnvelope(msg.envelope);
+        expect(res.retryable).toBe(false);
+      }
+    }
+
+    // Verify only valid consented deliveries were actually sent:
+    // - Emp 1: 0 sent (both skipped_not_eligible)
+    // - Emp 2: WA skipped_opt_out, Teams delivered (1 Teams)
+    // - Emp 3: WA delivered (1 WA), Teams skipped_no_teams_consent
+    // - Emp 4: 0 sent (both skipped_poll_closed)
+    expect(wa.outbox).toHaveLength(1);
+    expect(wa.outbox[0]?.envelope.employee.id).toBe(empIds[2]);
+    expect(teams.outbox).toHaveLength(1);
+    expect(teams.outbox[0]?.envelope.employee.id).toBe(empIds[1]);
+
+    const summary = await container.notificationService.getDeliverySummary(pollId);
+    expect(summary.total).toBe(8);
+    expect(summary.delivered).toBe(2);
+    expect(summary.skipped).toBe(6);
+    expect(summary.skipReasons).toEqual({
+      skipped_not_eligible: 2,
+      skipped_opt_out: 1,
+      skipped_no_teams_consent: 1,
+      skipped_poll_closed: 2,
+    });
+    expect((await repo.listNotificationJobs(pollId)).length).toBe(8);
+  });
+
+  it('rejects atomic vote transactions when the matched employee roster record is concurrently modified or reassigned', async () => {
+    const { container, repo } = await createDynamoContainer();
+    const inFuture = new Date(Date.now() + 7200_000).toISOString();
+
+    const evRes = await apiCall(container, 'POST', '/api/events', {
+      user: 'handler-1',
+      body: { title: 'Concurrent Roster Event', description: '', eventDate: inFuture, closingTime: inFuture },
+    });
+    const eventId = (evRes.json.event as { id: string }).id;
+    await apiCall(container, 'PATCH', `/api/events/${eventId}`, {
+      user: 'handler-1',
+      body: { status: 'active' },
+    });
+
+    const empRes = await apiCall(container, 'POST', `/api/events/${eventId}/employees`, {
+      user: 'handler-1',
+      body: {
+        employeeName: 'Employee A',
+        mobileNumber: '+12025550301',
+        corporateEmail: 'employee.a@example.com',
+        employeeId: 'EMP-001',
+        entraObjectId: 'oid-emp-a',
+      },
+    });
+    const emp = empRes.json.employee as {
+      id: string;
+      updatedAt: string;
+      corporateEmail: string;
+      employeeId: string;
+      entraObjectId: string;
+    };
+
+    const pollRes = await apiCall(container, 'POST', `/api/events/${eventId}/polls`, {
+      user: 'handler-1',
+      body: {
+        title: 'Concurrent Roster Poll',
+        deadline: inFuture,
+        questions: [
+          {
+            id: 'q1',
+            prompt: 'Approve?',
+            type: 'yes_no',
+            allowNominationNote: false,
+            options: [
+              { id: 'yes', label: 'Yes' },
+              { id: 'no', label: 'No' },
+            ],
+          },
+        ],
+      },
+    });
+    const pollId = (pollRes.json.poll as { id: string }).id;
+    await apiCall(container, 'POST', `/api/events/${eventId}/polls/${pollId}/publish`, {
+      user: 'handler-1',
+      body: { channels: 'none' },
+    });
+
+    // 1. Simulate concurrent metadata edit between eligibility check and TransactWriteItems -> 409 ROSTER_MODIFIED
+    await apiCall(container, 'PATCH', `/api/events/${eventId}/employees/${emp.id}`, {
+      user: 'handler-1',
+      body: { employeeName: 'Employee A Updated' },
+    });
+
+    await expect(
+      repo.submitBallotAtomic({
+        pollId,
+        eventId,
+        employeeRecordId: emp.id,
+        expectedEmployeeUpdatedAt: emp.updatedAt, // stale timestamp!
+        expectedEmployeeIdentity: {
+          entraObjectId: emp.entraObjectId,
+          corporateEmail: emp.corporateEmail,
+          employeeId: emp.employeeId,
+        },
+        identityKey: 'oid:oid-emp-a',
+        identityKeys: ['oid:oid-emp-a', 'email:employee.a@example.com', 'empid:EMP-001'],
+        nowIso: new Date().toISOString(),
+        ballot: {
+          id: 'bal_stale_1',
+          pollId,
+          eventId,
+          answers: [{ questionId: 'q1', selectedOptionIds: ['yes'] }],
+          submittedAt: new Date().toISOString(),
+        },
+      })
+    ).rejects.toMatchObject({ statusCode: 409, code: 'ROSTER_MODIFIED' });
+
+    // 2. Simulate concurrent identity reassignment to another employee -> 403 NOT_ELIGIBLE
+    await apiCall(container, 'PATCH', `/api/events/${eventId}/employees/${emp.id}`, {
+      user: 'handler-1',
+      body: {
+        corporateEmail: 'someone.else@example.com',
+        employeeId: 'EMP-999',
+        entraObjectId: 'oid-other',
+      },
+    });
+
+    await expect(
+      repo.submitBallotAtomic({
+        pollId,
+        eventId,
+        employeeRecordId: emp.id,
+        expectedEmployeeUpdatedAt: emp.updatedAt,
+        expectedEmployeeIdentity: {
+          entraObjectId: emp.entraObjectId,
+          corporateEmail: emp.corporateEmail,
+          employeeId: emp.employeeId,
+        },
+        identityKey: 'oid:oid-emp-a',
+        identityKeys: ['oid:oid-emp-a', 'email:employee.a@example.com', 'empid:EMP-001'],
+        nowIso: new Date().toISOString(),
+        ballot: {
+          id: 'bal_stale_2',
+          pollId,
+          eventId,
+          answers: [{ questionId: 'q1', selectedOptionIds: ['yes'] }],
+          submittedAt: new Date().toISOString(),
+        },
+      })
+    ).rejects.toMatchObject({ statusCode: 403, code: 'NOT_ELIGIBLE' });
+
+    // Zero ballots should have been recorded
+    expect(await repo.listAnonymousBallots(pollId)).toHaveLength(0);
+  });
+
+  it('handles duplicate, out-of-order, and multi-event WhatsApp status webhooks and reports read/skip breakdowns', async () => {
+    const appSecret = 'test-meta-app-secret-2';
+    const { container, repo } = await createDynamoContainer({ whatsappAppSecret: appSecret });
+
+    const sign = (body: string) =>
+      'sha256=' + crypto.createHmac('sha256', appSecret).update(body, 'utf8').digest('hex');
+
+    // Seed two sent WhatsApp jobs
+    for (const [jobId, wamid] of [
+      ['ntf_wa_a', 'wamid.ORDER_A'],
+      ['ntf_wa_b', 'wamid.ORDER_B'],
+    ] as const) {
+      await repo.createNotificationJobIdempotent({
+        id: jobId,
+        idempotencyKey: `poll_wh:invite:publish:${jobId}:whatsapp`,
+        eventId: 'evt_wh',
+        pollId: 'poll_wh',
+        employeeRecordId: 'emp_wh',
+        channel: 'whatsapp',
+        kind: 'invite',
+        status: 'queued',
+        attempts: 1,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      await repo.updateNotificationJob('poll_wh', jobId, {
+        status: 'sent',
+        providerMessageId: wamid,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    // 1. Single webhook containing out-of-order batch (read@200 before delivered@100) + unknown message ID
+    const batchPayload = JSON.stringify({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                statuses: [
+                  { id: 'wamid.ORDER_A', status: 'read', timestamp: '1765800200' },
+                  { id: 'wamid.ORDER_A', status: 'delivered', timestamp: '1765800100' },
+                  { id: 'wamid.UNKNOWN', status: 'delivered', timestamp: '1765800150' },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const batchRes = await apiCall(container, 'POST', '/api/webhooks/whatsapp', {
+      rawBody: batchPayload,
+      headers: { 'X-Hub-Signature-256': sign(batchPayload) },
+    });
+    expect(batchRes.status).toBe(200);
+    // Sorted by timestamp: delivered@100 (updated) -> read@200 (updated); unknown@150 (unknown)
+    expect(batchRes.json).toEqual({
+      received: 3,
+      updated: 2,
+      duplicates: 0,
+      outOfOrder: 0,
+      unknown: 1,
+    });
+    expect((await repo.getNotificationJob('poll_wh', 'ntf_wa_a'))?.status).toBe('read');
+
+    // 2. Duplicate 'read' webhook & out-of-order 'failed' after 'read'
+    const dupAndStale = JSON.stringify({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                statuses: [
+                  { id: 'wamid.ORDER_A', status: 'read', timestamp: '1765800200' },
+                  { id: 'wamid.ORDER_A', status: 'failed', timestamp: '1765800250' },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const dupRes = await apiCall(container, 'POST', '/api/webhooks/whatsapp', {
+      rawBody: dupAndStale,
+      headers: { 'X-Hub-Signature-256': sign(dupAndStale) },
+    });
+    expect(dupRes.status).toBe(200);
+    expect(dupRes.json).toEqual({
+      received: 2,
+      updated: 0,
+      duplicates: 1,
+      outOfOrder: 1,
+      unknown: 0,
+    });
+    expect((await repo.getNotificationJob('poll_wh', 'ntf_wa_a'))?.status).toBe('read');
+
+    // 3. Job B transitions to 'failed', then receives duplicate 'failed' and out-of-order 'sent'
+    const failPayload = JSON.stringify({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                statuses: [
+                  {
+                    id: 'wamid.ORDER_B',
+                    status: 'failed',
+                    timestamp: '1765800300',
+                    errors: [{ code: 131026, title: 'Message undeliverable' }],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const failRes = await apiCall(container, 'POST', '/api/webhooks/whatsapp', {
+      rawBody: failPayload,
+      headers: { 'X-Hub-Signature-256': sign(failPayload) },
+    });
+    expect(failRes.status).toBe(200);
+    expect(failRes.json).toMatchObject({ received: 1, updated: 1 });
+
+    const dupFailAndStaleSent = JSON.stringify({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                statuses: [
+                  { id: 'wamid.ORDER_B', status: 'failed', timestamp: '1765800300' },
+                  { id: 'wamid.ORDER_B', status: 'sent', timestamp: '1765800050' },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const failDupRes = await apiCall(container, 'POST', '/api/webhooks/whatsapp', {
+      rawBody: dupFailAndStaleSent,
+      headers: { 'X-Hub-Signature-256': sign(dupFailAndStaleSent) },
+    });
+    expect(failDupRes.status).toBe(200);
+    expect(failDupRes.json).toEqual({
+      received: 2,
+      updated: 0,
+      duplicates: 1,
+      outOfOrder: 1,
+      unknown: 0,
+    });
+    expect((await repo.getNotificationJob('poll_wh', 'ntf_wa_b'))?.status).toBe('failed');
+
+    // 4. Verify rich delivery summary reports read, delivered, failed, and byStatus
+    const summary = await container.notificationService.getDeliverySummary('poll_wh');
+    expect(summary.total).toBe(2);
+    expect(summary.delivered).toBe(1);
+    expect(summary.read).toBe(1);
+    expect(summary.failed).toBe(1);
+    expect(summary.byChannel.whatsapp.read).toBe(1);
+    expect(summary.byStatus).toEqual({ read: 1, failed: 1 });
   });
 });
