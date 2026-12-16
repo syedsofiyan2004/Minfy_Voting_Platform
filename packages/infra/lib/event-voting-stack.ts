@@ -24,6 +24,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export interface EventVotingStackProps extends cdk.StackProps {
+  /** Deployment stage identifier (e.g. 'staging' | 'production') */
+  stage?: 'staging' | 'production';
   /** Microsoft Entra ID Tenant ID for Cognito OIDC federation */
   entraTenantId?: string;
   /** Entra App Registration Client ID (non-secret identifier) */
@@ -54,6 +56,10 @@ export class EventVotingStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: EventVotingStackProps = {}) {
     super(scope, id, props);
+
+    const stage = props.stage ?? 'production';
+    cdk.Tags.of(this).add('Application', 'EventVote');
+    cdk.Tags.of(this).add('Stage', stage);
 
     const defaultBundledPath = path.resolve(__dirname, '../../backend/dist-lambda');
     const backendDistPath = props.backendDistPath ?? defaultBundledPath;
@@ -479,7 +485,11 @@ export class EventVotingStack extends cdk.Stack {
     });
 
     // Stack outputs (including production frontend runtime config values)
+    new cdk.CfnOutput(this, 'Stage', { value: stage });
     new cdk.CfnOutput(this, 'CloudFrontUrl', { value: resolvedPublicUrl });
+    new cdk.CfnOutput(this, 'CloudFrontDistributionId', {
+      value: this.distribution.distributionId,
+    });
     new cdk.CfnOutput(this, 'ApiEndpoint', { value: this.httpApi.apiEndpoint });
     new cdk.CfnOutput(this, 'WhatsAppWebhookUrl', {
       value: `${this.httpApi.apiEndpoint}/api/webhooks/whatsapp`,
@@ -489,6 +499,9 @@ export class EventVotingStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'CognitoDomain', { value: cognitoDomainHost });
     new cdk.CfnOutput(this, 'DynamoTableName', { value: this.table.tableName });
     new cdk.CfnOutput(this, 'FrontendBucketName', { value: frontendBucket.bucketName });
+    new cdk.CfnOutput(this, 'EntraOidcSecretArn', { value: entraOidcSecret.secretArn });
+    new cdk.CfnOutput(this, 'WhatsAppSecretArn', { value: whatsappSecret.secretArn });
+    new cdk.CfnOutput(this, 'TeamsSecretArn', { value: teamsSecret.secretArn });
     new cdk.CfnOutput(this, 'FrontendRuntimeConfig', {
       description: 'Upload this JSON as /config.json to the private FrontendBucket S3 origin',
       value: cdk.Fn.sub(

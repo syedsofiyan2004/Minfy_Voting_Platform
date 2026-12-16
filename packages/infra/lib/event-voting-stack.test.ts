@@ -96,9 +96,14 @@ describe('EventVotingStack CDK synthesis', () => {
       },
     });
 
-    // Frontend runtime config & Cognito domain outputs
+    // Frontend runtime config, Cognito domain, CloudFront ID & Secrets Manager outputs
+    template.hasOutput('Stage', {});
+    template.hasOutput('CloudFrontDistributionId', {});
     template.hasOutput('CognitoDomain', {});
     template.hasOutput('FrontendRuntimeConfig', {});
     template.hasOutput('WhatsAppWebhookUrl', {});
+    template.hasOutput('EntraOidcSecretArn', {});
+    template.hasOutput('WhatsAppSecretArn', {});
+    template.hasOutput('TeamsSecretArn', {});
   });
 });
