@@ -61,21 +61,43 @@ Captured from the running local app (dev auth, fictional seed data). Files live 
 | Repeat vote prevented | ![Already voted](docs/screenshots/17-vote-already-recorded.png) |
 | Employee blocked from the management portal | ![Portal restricted](docs/screenshots/18-employee-blocked-from-portal.png) |
 
-## Verification Commands
+## Verification Commands & Latest Results
 
 ```bash
+npm run build
 npm run typecheck
 npm run lint
 npm run test
-npm run build
+npm run teams:validate
+npm run deploy:staging:dry-run
 ```
 
-## External Prerequisites Before Production Rollout
+### Real DynamoDB Local validation
 
-Live integrations (`Cognito + Microsoft Entra ID OIDC`, `Meta WhatsApp Cloud API`, and `Microsoft Teams proactive app`) are implemented behind provider adapters and CDK constructs, **not yet verified against live corporate credentials**. Before production deployment:
+The DynamoDB integration suite (`packages/backend/src/dynamodb.integration.test.ts`) runs against an in-process wire-protocol server by default and switches to real `amazon/dynamodb-local` whenever `DYNAMODB_LOCAL_ENDPOINT` is set:
 
-1. Configure Microsoft Entra ID app registration & populate the Secrets Manager `EntraOidcClientSecret`, `WhatsAppCloudSecret`, and `TeamsProactiveSecret` secrets out-of-band.
-2. Assign event handlers to the Cognito `event-handlers` group and confirm Entra `email`, `oid`, and `employeeid` claim mapping.
-3. Obtain Meta WhatsApp Business approved template approval and recipient opt-in records.
-4. Install and tenant-authorize the Microsoft Teams notification app and verify Entra Object IDs for recipients.
-5. Deploy with CDK (`cd packages/infra && npx cdk deploy`) and upload `packages/frontend/dist` to the private S3 bucket behind CloudFront.
+```bash
+docker run -d --rm -p 8000:8000 amazon/dynamodb-local:latest -jar DynamoDBLocal.jar -inMemory -sharedDb
+DYNAMODB_LOCAL_ENDPOINT=http://localhost:8000 npx vitest run packages/backend/src/dynamodb.integration.test.ts
+```
+
+### Completed in this iteration (verified)
+
+- **Delivery-time revalidation**: `NotificationProcessor.processEnvelope` re-reads event, poll, and employee records from storage after claiming each job, skipping with `skipped_poll_closed`, `skipped_not_eligible`, `skipped_opt_out`, `skipped_no_teams_consent`, or `skipped_already_voted` before invoking any channel adapter.
+- **Concurrent roster-modification guards on atomic voting**: `submitBallotAtomic` verifies the matched employee's `updatedAt` timestamp and authoritative corporate identity attributes (`entraObjectId`, `corporateEmail`, `employeeId`) inside the DynamoDB `TransactWriteItems` `ConditionCheck`, rejecting concurrent identity reassignments with `403 NOT_ELIGIBLE` and concurrent metadata modifications with `409 ROSTER_MODIFIED`.
+- **WhatsApp webhook resilience & notification status reporting**: `extractWhatsAppStatusEvents` orders multi-event batches by provider timestamp; `applyWhatsAppDeliveryStatus` tracks `providerStatusTimestamp`, deduplicates repeated webhooks, blocks out-of-order regressions (including `failed -> sent` and `delivered/read -> failed`), and returns `{ received, updated, duplicates, outOfOrder, unknown }`. `DeliverySummary` now exposes `read`, `byStatus`, and `skipReasons` alongside per-channel totals.
+- **Microsoft Teams app manifest & permissions**: Added `teams/manifest.json` (v1.19 with `pollPublished` and `pollReminder` activity types), `teams/color.png`, `teams/outline.png`, `teams/entra-permissions.json` (`TeamsActivity.Send`, `TeamsAppInstallation.ReadForUser.All`, `User.Read.All`), and `scripts/package-teams-app.mjs` (`npm run teams:validate` / `npm run teams:package`).
+- **Reproducible AWS staging deployment**: Parameterized `packages/infra` with `STAGE` / `STACK_NAME`, added `CloudFrontDistributionId` and Secrets Manager ARN outputs, pinned `aws-cdk` CLI (`2.1151.0`), and added `deploy/staging.env.example` plus `scripts/deploy-staging.mjs` (`npm run deploy:staging:dry-run` / `npm run deploy:staging`).
+- **CI workflow**: Added `.github/workflows/ci.yml` running build + Lambda bundling, ESLint, TypeScript checks, unit/integration tests, Teams manifest validation, production & staging CDK synthesis, and real `amazon/dynamodb-local` integration tests.
+- **Verification results**: `npm run build`, `npm run typecheck`, `npm run lint`, `npm run test` (6 test files / 26 tests passed), `npm run teams:validate`, `npm run deploy:staging:dry-run` (staging CDK synth), `npm run cdk:synth` (production CDK synth), and `packages/backend/src/dynamodb.integration.test.ts` against real `amazon/dynamodb-local:latest` (9/9 tests passed) all succeeded.
+
+## Remaining Prerequisites for Next Iteration / Live Staging Rollout
+
+Live integrations (`Cognito + Microsoft Entra ID OIDC`, `Meta WhatsApp Cloud API`, and `Microsoft Teams proactive app`) are implemented behind provider adapters, CDK constructs, and packaging scripts, **not yet verified against live corporate credentials**. Before live staging or production deployment:
+
+1. Bootstrap the target AWS staging account/region (`npx cdk bootstrap`), export non-secret parameters from `deploy/staging.env.example`, and run `npm run deploy:staging`.
+2. Configure Microsoft Entra ID OIDC app registration (redirect URI `<CloudFrontUrl>/auth/callback`) and populate the Secrets Manager `EntraOidcSecretArn`, `WhatsAppSecretArn`, and `TeamsSecretArn` values out-of-band.
+3. Assign event handlers to the Cognito `event-handlers` group and confirm Entra `email`, `oid`, and `employeeid` claim mapping against a real sign-in.
+4. Register the `WhatsAppWebhookUrl` output with Meta WhatsApp Cloud API, obtain template approval for `WHATSAPP_TEMPLATE_NAME`, and record recipient opt-in consent.
+5. Package the Teams app (`npm run teams:package`), upload `teams/dist/eventvote-teams-app.zip` to the Microsoft Teams Admin Center, grant admin consent for the Graph application permissions in `teams/entra-permissions.json`, install the app for target employees, and set `TEAMS_APP_INSTALLED=true`.
+6. Optionally attach a custom domain + ACM certificate to CloudFront (which also activates TLS 1.2+ custom security policy in place of the default CloudFront certificate).
